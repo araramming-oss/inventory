@@ -519,6 +519,10 @@ async function dbSaveProducts(prods) {
 // 상품 1개만 업데이트 (안전재고, 수량 등 개별 수정 시)
 async function dbUpdateProduct(p) {
   if (!SUPA_ENABLED) return;
+  if (!p.code) {
+    p.code = nextPasteCode(p.cat);
+    try { localStorage.setItem('edu-products', JSON.stringify(products)); } catch(_) {}
+  }
   const row = {
     code: p.code, name: p.name, model: p.model||'', spec: p.spec||'',
     cat: p.cat, loc: p.loc||'', unit: p.unit,
@@ -536,61 +540,17 @@ async function dbDeleteProduct(code) {
   if (error) console.error('dbDeleteProduct error:', JSON.stringify(error));
 }
 
-// ========== 상품 별칭 (붙여넣기 입고 때 다르게 들어오는 이름 기억) ==========
-// 비교용 키: 소문자 + 공백 전부 제거 (그 외는 정확히 일치해야 함)
-function aliasKey(s) { return String(s||'').toLowerCase().replace(/\s+/g, ''); }
-
-async function dbLoadAliases() {
-  if (!SUPA_ENABLED) return [];
-  const { data, error } = await sbClient.from('inventory_aliases').select('*').limit(5000);
-  if (error) { console.warn('별칭 표를 불러오지 못했어요 (표가 아직 없을 수 있음):', JSON.stringify(error)); return []; }
-  return (data || []).map(r => ({ key: r.alias_key, alias: r.alias, code: r.product_code }));
-}
-async function dbSaveAlias(a) {
-  if (!SUPA_ENABLED) return;
-  const { error } = await sbClient.from('inventory_aliases')
-    .upsert([{ alias_key: a.key, alias: a.alias, product_code: a.code }], { onConflict: 'alias_key' });
-  if (error) console.error('dbSaveAlias error:', JSON.stringify(error));
-}
-async function dbDeleteAlias(key) {
-  if (!SUPA_ENABLED) return;
-  const { error } = await sbClient.from('inventory_aliases').delete().eq('alias_key', key);
-  if (error) console.error('dbDeleteAlias error:', JSON.stringify(error));
-}
-async function dbDeleteAliasesByCode(code) {
-  if (!SUPA_ENABLED) return;
-  const { error } = await sbClient.from('inventory_aliases').delete().eq('product_code', code);
-  if (error) console.error('dbDeleteAliasesByCode error:', JSON.stringify(error));
-}
-async function dbRecodeAliases(oldCode, newCode) {
-  if (!SUPA_ENABLED) return;
-  const { error } = await sbClient.from('inventory_aliases').update({ product_code: newCode }).eq('product_code', oldCode);
-  if (error) console.error('dbRecodeAliases error:', JSON.stringify(error));
-}
-
-// 별칭 추가 (같은 키가 있으면 새 상품으로 덮어씀). 상품 본래 이름과 같으면 저장하지 않음
-function addAlias(alias, code) {
-  const key = aliasKey(alias);
-  const p = products.find(p => p.code === code);
-  if (!key || !p || aliasKey(p.name) === key) return false;
-  const existing = aliases.find(a => a.key === key);
-  if (existing && existing.code === code) return false;
-  if (existing) { existing.code = code; existing.alias = alias; }
-  else aliases.push({ key, alias, code });
-  dbSaveAlias({ key, alias, code }).catch(e => console.warn('별칭 저장 실패:', e));
-  return true;
-}
-
 // 히스토리 1건 추가
 async function dbAddHistory(h) {
   if (!SUPA_ENABLED) return;
-  const { error } = await sbClient.from('inventory_history').insert([{
+  const { data, error } = await sbClient.from('inventory_history').insert([{
     date: h.date, type: h.type, product: h.product,
     model: h.model||'', spec: h.spec||'', qty: h.qty,
     qty_unit: h.qtyUnit||'', person: h.person||'',
     semester: h.semester||'', note: h.note||''
-  }]);
-  if (error) console.error('dbAddHistory error:', JSON.stringify(error));
+  }]).select('id');
+  if (error) { console.error('dbAddHistory error:', JSON.stringify(error)); throw error; }
+  if (data && data[0]) h.id = data[0].id;
 }
 
 // 히스토리 여러건 추가
@@ -602,8 +562,9 @@ async function dbAddHistoryBulk(list) {
     qty_unit: h.qtyUnit||'', person: h.person||'',
     semester: h.semester||'', note: h.note||''
   }));
-  const { error } = await sbClient.from('inventory_history').insert(rows);
-  if (error) console.error('dbAddHistoryBulk error:', JSON.stringify(error));
+  const { data, error } = await sbClient.from('inventory_history').insert(rows).select('id');
+  if (error) { console.error('dbAddHistoryBulk error:', JSON.stringify(error)); throw error; }
+  if (data && data.length === list.length) data.forEach((r, i) => { list[i].id = r.id; });
 }
 
 // 로그 추가
@@ -624,10 +585,64 @@ function sbToProduct(r) {
 function sbToHistory(r) {
   return { date:r.date, type:r.type, product:r.product, model:r.model,
     spec:r.spec, qty:r.qty, qtyUnit:r.qty_unit, person:r.person,
-    semester:r.semester, note:r.note, created_at:r.created_at };
+    semester:r.semester, note:r.note, created_at:r.created_at, id:r.id };
 }
 function sbToLog(r) {
   return { date:r.date, action:r.action, name:r.name, detail:r.detail };
+}
+
+// ===== 공통 헬퍼 (v90) =====
+// 서버 저장 실패를 화면에 알림 (예전엔 콘솔에만 찍혀서 모르고 지나갔음)
+function syncFail(e) {
+  console.warn('Supabase 저장 실패:', e);
+  try { toast('⚠️ 서버 저장 실패 — 인터넷을 확인하고 새로고침 전에 다시 시도하세요'); } catch(_) {}
+}
+// 이력 ↔ 상품 매칭 (이름+모델+규격 우선, 없으면 이름만)
+const _hpCache = new Map(); let _hpLen = -1;
+function findProductForHistory(h) {
+  if (_hpLen !== products.length) { _hpCache.clear(); _hpLen = products.length; }
+  const key = (h.product||'') + '|' + (h.model||'') + '|' + (h.spec||'');
+  if (_hpCache.has(key)) return _hpCache.get(key);
+  const m = h.model||'', sp = h.spec||'';
+  const p = products.find(p => p.name===h.product && (p.model||'')===m && (p.spec||'')===sp)
+         || products.find(p => p.name===h.product && (p.spec||'')===sp)
+         || products.find(p => p.name===h.product);
+  _hpCache.set(key, p);
+  return p;
+}
+function sameProd(h, p) {
+  if (h.product !== p.name) return false;
+  if (!h.model && !h.spec) return true;           // 옛 이력(모델/규격 없음)은 이름만 비교
+  return (h.model||'') === (p.model||'') && (h.spec||'') === (p.spec||'');
+}
+// 낱개로 기록된 이력인지 (개 단위 상품은 '낱개'로 구분 저장)
+function isPcsRecord(h, p) {
+  return !!(p && p.pcs > 0 && (h.qtyUnit === '낱개' || (h.qtyUnit === '개' && p.unit !== '개')));
+}
+// 이력 수량을 상품 기본단위(박스 등)로 환산
+function histBaseQty(h) {
+  const p = findProductForHistory(h);
+  return isPcsRecord(h, p) ? h.qty / p.pcs : h.qty;
+}
+// 재고 표시: 낱개 환산 상품은 "40개 (2박스)"
+function fmtQty(p) {
+  return p.pcs > 0 ? `${Math.round(p.qty*p.pcs)}개 (${p.qty}${p.unit})` : `${p.qty}${p.unit}`;
+}
+// 재고 증감. 낱개 환산 상품은 '낱개 수' 기준으로 계산해 소수 오차가 쌓이지 않게 함
+function adjustQty(p, delta, inPieces) {
+  if (p.pcs > 0) {
+    const cur = Math.round(p.qty * p.pcs);
+    const d = Math.round(inPieces ? delta : delta * p.pcs);
+    p.qty = Math.round((cur + d) / p.pcs * 1e6) / 1e6;
+  } else {
+    p.qty = Math.round((p.qty + delta) * 1000) / 1000;
+  }
+}
+function histYear(h) {
+  const m = (h.date||'').match(/(\d{4})\./);
+  if (m) return m[1];
+  if (h.created_at) { const y = new Date(h.created_at).getFullYear(); if (y) return String(y); }
+  return String(new Date().getFullYear());
 }
 </script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
@@ -1294,15 +1309,6 @@ function sbToLog(r) {
       </div>
 
     </div>
-    <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)">
-      <div style="font-size:13px;font-weight:600;margin-bottom:4px">다른 이름 (별칭)</div>
-      <div style="font-size:11px;color:var(--text3);margin-bottom:8px">스프레드시트 붙여넣기 입고 때 이 이름으로 들어오면 이 상품으로 자동 매칭돼요. 잘못된 이름은 ✕로 지우세요.</div>
-      <div id="ep-alias-list" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px"></div>
-      <div style="display:flex;gap:6px">
-        <input class="form-input" id="ep-alias-input" placeholder="예: 스카치 양면테이프(136D) 19mm" style="flex:1" onkeydown="if(event.key==='Enter'){event.preventDefault();addAliasFromEdit();}">
-        <button class="btn btn-secondary btn-sm" onclick="addAliasFromEdit()">+ 추가</button>
-      </div>
-    </div>
     <div class="modal-actions">
       <button class="btn btn-secondary" onclick="closeModal('edit-product')">취소</button>
       <button class="btn btn-primary" onclick="saveProduct()">저장</button>
@@ -1427,7 +1433,7 @@ function sbToLog(r) {
 
 <script>
 // ========== STATE ==========
-const DATA_VERSION = 'v89-paste-in';
+const DATA_VERSION = 'v90-fixes';
 if (localStorage.getItem('edu-version') !== DATA_VERSION) {
   // 버전이 바뀌어도 기존 데이터는 유지 — 버전 번호만 업데이트
   localStorage.setItem('edu-version', DATA_VERSION);
@@ -1442,7 +1448,6 @@ let actionLog = JSON.parse(localStorage.getItem('edu-log') || '[]');
 let currentIO = 'in';
 let bulkList = [];
 let bulkInList = [];
-let aliases = []; // { key, alias, code }
 let uploadRows = [];
 let auditData = JSON.parse(localStorage.getItem('edu-audit-data') || '{}');
 let auditHistoryLog = JSON.parse(localStorage.getItem('edu-audit-history') || '[]');
@@ -1887,12 +1892,12 @@ function save() {
 
 function saveHistoryItem(h) {
   localStorage.setItem('edu-history', JSON.stringify(history));
-  dbAddHistory(h).catch(e => console.warn('Supabase history error:', e));
+  dbAddHistory(h).catch(syncFail);
 }
 
 function saveHistoryBulk(list) {
   localStorage.setItem('edu-history', JSON.stringify(history));
-  dbAddHistoryBulk(list).catch(e => console.warn('Supabase bulk error:', e));
+  dbAddHistoryBulk(list).catch(syncFail);
 }
 
 // ========== NAV ==========
@@ -1920,7 +1925,7 @@ function renderDashboard() {
   document.getElementById('d-qty').textContent = products.reduce((s,p)=>s+p.qty,0);
   const low = products.filter(p => p.safe > 0 && p.qty <= p.safe);
   document.getElementById('d-low').textContent = low.length;
-  const today = new Date().toLocaleDateString('ko-KR', {month:'2-digit',day:'2-digit'});
+  const today = new Date().toLocaleDateString('ko-KR', {month:'2-digit',day:'2-digit'}).replace(/ /g,'');
   const tod = history.filter(h => h.date.startsWith(today));
   document.getElementById('d-today').textContent = tod.length;
   const tb = document.getElementById('dash-history');
@@ -1992,7 +1997,7 @@ function addProduct() {
   products.push({ code, name, model, spec, cat, loc, unit: unit||'개', safe, pcs, price: 0, qty: init });
   if (init > 0) history.push({ date: fmt(new Date()), type: 'in', product: name, qty: init, person: '초기등록', note: spec ? spec : '초기재고' });
   localStorage.setItem('edu-products', JSON.stringify(products));
-  dbUpdateProduct(products[products.length-1]).catch(e => console.warn('Supabase add error:', e));
+  dbUpdateProduct(products[products.length-1]).catch(syncFail);
   closeModal('add-product'); renderProducts();
   ['p-code','p-name','p-model','p-spec','p-loc','p-unit','p-safe','p-pcs','p-init'].forEach(id => document.getElementById(id).value = '');
   toast('✅ 상품이 등록되었습니다');
@@ -2005,72 +2010,29 @@ function editProduct(i) {
   document.getElementById('ep-name').value = p.name;
   document.getElementById('ep-model').value = p.model||'';
   document.getElementById('ep-spec').value = p.spec||'';
-  document.getElementById('ep-cat').value = p.cat;
+  const epc = document.getElementById('ep-cat');
+  if (p.cat && ![...epc.options].some(o => o.value === p.cat)) epc.add(new Option(p.cat, p.cat));
+  epc.value = p.cat;
   document.getElementById('ep-unit').value = p.unit;
   document.getElementById('ep-safe').value = p.safe;
   document.getElementById('ep-pcs').value = p.pcs||'';
   document.getElementById('ep-loc').value = p.loc||'';
-  document.getElementById('ep-alias-input').value = '';
-  renderAliasList(p.code);
   openModal('edit-product');
-}
-function renderAliasList(code) {
-  const box = document.getElementById('ep-alias-list');
-  if (!box) return;
-  const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
-  const list = aliases.filter(a => a.code === code);
-  box.innerHTML = list.length
-    ? list.map(a => `<span style="display:inline-flex;align-items:center;gap:4px;background:var(--surface2);border:1px solid var(--border);border-radius:12px;padding:2px 4px 2px 10px;font-size:12px">${esc(a.alias)}
-        <button onclick="removeAlias('${encodeURIComponent(a.key)}')" title="별칭 삭제" style="background:none;border:none;color:var(--text3);cursor:pointer;font-size:12px;padding:0 4px">✕</button></span>`).join('')
-    : '<span style="font-size:12px;color:var(--text3)">아직 없어요</span>';
-}
-function addAliasFromEdit() {
-  const i = parseInt(document.getElementById('ep-idx').value);
-  const p = products[i];
-  const input = document.getElementById('ep-alias-input');
-  const val = input.value.trim();
-  if (!val) return;
-  const other = aliases.find(a => a.key === aliasKey(val) && a.code !== p.code);
-  if (other) {
-    const op = products.find(x => x.code === other.code);
-    if (!confirm(`이 이름은 이미 "${op ? op.name : other.code}"의 별칭이에요.\n이 상품으로 옮길까요?`)) return;
-  }
-  if (addAlias(val, p.code)) { saveLog('별칭 추가', p.name, val); toast('✅ 별칭을 추가했어요'); }
-  else toast('이미 등록된 이름이에요');
-  input.value = '';
-  renderAliasList(p.code);
-}
-function removeAlias(encKey) {
-  const key = decodeURIComponent(encKey);
-  const a = aliases.find(a => a.key === key);
-  if (!a) return;
-  aliases = aliases.filter(x => x.key !== key);
-  dbDeleteAlias(key).catch(e => console.warn('별칭 삭제 실패:', e));
-  const p = products.find(x => x.code === a.code);
-  saveLog('별칭 삭제', p ? p.name : a.code, a.alias);
-  renderAliasList(a.code);
-  toast('🗑️ 별칭을 지웠어요');
 }
 function saveProduct() {
   const i = parseInt(document.getElementById('ep-idx').value);
   const oldName = products[i].name; // 수정 전 상품명
-  const oldCode = products[i].code; // 수정 전 코드 (별칭 연결 유지용)
   products[i].code = document.getElementById('ep-code').value.trim();
   products[i].name = document.getElementById('ep-name').value.trim();
   products[i].model = document.getElementById('ep-model').value.trim();
   products[i].spec = document.getElementById('ep-spec').value.trim();
-  products[i].cat = document.getElementById('ep-cat').value;
+  products[i].cat = document.getElementById('ep-cat').value || products[i].cat;
   products[i].unit = document.getElementById('ep-unit').value.trim();
   products[i].safe = parseInt(document.getElementById('ep-safe').value)||0;
   products[i].pcs = parseInt(document.getElementById('ep-pcs').value)||0;
   products[i].loc = document.getElementById('ep-loc').value.trim();
   const newName = products[i].name;
-
-  // 상품 코드가 바뀌었으면 별칭도 새 코드로 옮김
-  if (oldCode !== products[i].code) {
-    aliases.forEach(a => { if (a.code === oldCode) a.code = products[i].code; });
-    dbRecodeAliases(oldCode, products[i].code).catch(e => console.warn('별칭 코드 변경 실패:', e));
-  }
+  _hpCache.clear();
 
   // 상품명이 바뀌었으면 입출고 내역도 업데이트
   if (oldName !== newName) {
@@ -2081,12 +2043,12 @@ function saveProduct() {
       .update({ product: newName })
       .eq('product', oldName)
       .then(() => console.log('✅ 입출고 내역 상품명 업데이트 완료'))
-      .catch(e => console.warn('Supabase history update error:', e));
+      .catch(syncFail);
   }
 
   saveLog('수정', newName, `코드: ${products[i].code}`);
   localStorage.setItem('edu-products', JSON.stringify(products));
-  dbUpdateProduct(products[i]).catch(e => console.warn('Supabase update error:', e));
+  dbUpdateProduct(products[i]).catch(syncFail);
   closeModal('edit-product'); renderProducts(); renderIO(); toast('✅ 수정되었습니다');
 }
 function delProduct(i) {
@@ -2094,8 +2056,6 @@ function delProduct(i) {
   saveLog('삭제', products[i].name, `코드: ${products[i].code} / 카테고리: ${products[i].cat}`);
   const delCode = products[i].code;
   products.splice(i, 1);
-  aliases = aliases.filter(a => a.code !== delCode);
-  dbDeleteAliasesByCode(delCode).catch(e => console.warn('별칭 삭제 실패:', e));
   localStorage.setItem('edu-products', JSON.stringify(products));
   dbDeleteProduct(delCode).catch(e => console.warn('Supabase delete error:', e));
   renderProducts(); toast('🗑️ 삭제되었습니다');
@@ -2166,19 +2126,22 @@ function toggleIODropdown() {
 
 function filterIOProduct() {
   const q = document.getElementById('io-product-search').value.toLowerCase();
-  const list = products.map((p,i)=>({p,i})).filter(({p}) => !p.inactive &&
-    !q || p.name.toLowerCase().includes(q) ||
+  const list = products.map((p,i)=>({p,i})).filter(({p}) => !p.inactive && (!q ||
+    p.name.toLowerCase().includes(q) ||
     (p.model||'').toLowerCase().includes(q) ||
     (p.spec||'').toLowerCase().includes(q) ||
     (p.cat||'').toLowerCase().includes(q)
-  );
+  ));
   buildIODropdown(list);
   document.getElementById('io-product-dropdown').style.display = 'block';
   ioDropdownOpen = true;
 }
 
-function selectIOProduct(i) {
+function selectIOProduct(i, keepUnit) {
   const p = products[i];
+  if (!keepUnit && String(document.getElementById('io-product').value) !== String(i)) {
+    const us = document.getElementById('io-unit-sel'); if (us) us.value = 'unit';
+  }
   document.getElementById('io-product').value = i;
   document.getElementById('io-product-search').value = getIOProductLabel(p);
   hideIODropdown();
@@ -2225,41 +2188,50 @@ function updateIOUnit() {
     preview.style.display = 'none';
   }
 }
+let _ioBusy = false;
 function submitIO() {
+  if (_ioBusy) return;
   const pi = parseInt(document.getElementById('io-product').value);
   const inputQty = parseInt(document.getElementById('io-qty').value)||0;
   const unitMode = document.getElementById('io-unit-sel').value;
   const person = document.getElementById('io-person').value.trim() || '미입력';
   const note = document.getElementById('io-note').value.trim();
   const p = products[pi];
+  if (!p) { toast('❌ 상품을 선택하세요'); return; }
   if (!inputQty || inputQty < 1) { toast('❌ 수량을 입력하세요'); return; }
-  // 낱개 모드면 박스 단위로 환산 (소수점 허용)
-  let qty = inputQty;
-  let qtyDisplay = inputQty + (p.pcs && unitMode==='pcs' ? '개' : p.unit);
+  const isPcs = !!(p.pcs && p.pcs > 0 && unitMode === 'pcs');
   let noteAuto = note;
-  if (p.pcs && p.pcs > 0 && unitMode === 'pcs') {
-    qty = inputQty / p.pcs;
-    if (!noteAuto) noteAuto = `낱개 ${inputQty}개`;
-  } else if (p.pcs && p.pcs > 0 && unitMode === 'unit') {
-    if (!noteAuto) noteAuto = `${inputQty}${p.unit}(${inputQty*p.pcs}개)`;
+  if (isPcs) { if (!noteAuto) noteAuto = `낱개 ${inputQty}개`; }
+  else if (p.pcs && p.pcs > 0) { if (!noteAuto) noteAuto = `${inputQty}${p.unit}(${inputQty*p.pcs}개)`; }
+
+  // 재고 부족 검사 + 증감 (낱개 환산 상품은 낱개 수 기준)
+  if (p.pcs && p.pcs > 0) {
+    const need = isPcs ? inputQty : inputQty * p.pcs;
+    const cur = Math.round(p.qty * p.pcs);
+    if (currentIO === 'out' && cur < need) { toast(`❌ 재고가 부족합니다 (현재 ${cur}개)`); return; }
+    adjustQty(p, currentIO === 'in' ? need : -need, true);
+  } else {
+    if (currentIO === 'out' && p.qty + 1e-9 < inputQty) { toast('❌ 재고가 부족합니다'); return; }
+    adjustQty(p, currentIO === 'in' ? inputQty : -inputQty);
   }
-  if (currentIO === 'out' && p.qty < qty) { toast('❌ 재고가 부족합니다'); return; }
-  if (currentIO === 'in') p.qty = Math.round((p.qty + qty) * 1000) / 1000;
-  else p.qty = Math.round((p.qty - qty) * 1000) / 1000;
+  _ioBusy = true; setTimeout(() => { _ioBusy = false; }, 700);
+
   const semester = currentIO === 'in' ? (document.getElementById('io-semester').value || '') : '';
-  const newH = { date: fmt(new Date()), type: currentIO, product: p.name, model: p.model||'', spec: p.spec||'', qty: inputQty, qtyUnit: unitMode==='pcs'?'개':p.unit, person, semester, note: noteAuto };
+  // 개 단위 상품은 박스/낱개 구분이 안 되므로 낱개 기록은 '낱개'로 저장
+  const qtyUnit = isPcs ? (p.unit === '개' ? '낱개' : '개') : p.unit;
+  const newH = { date: fmt(new Date()), type: currentIO, product: p.name, model: p.model||'', spec: p.spec||'', qty: inputQty, qtyUnit, person, semester, note: noteAuto, created_at: new Date().toISOString() };
   history.push(newH);
   localStorage.setItem('edu-products', JSON.stringify(products));
   localStorage.setItem('edu-history', JSON.stringify(history));
-  dbUpdateProduct(p).catch(e => console.warn('Supabase qty error:', e));
-  dbAddHistory(newH).catch(e => console.warn('Supabase history error:', e));
+  dbUpdateProduct(p).catch(syncFail);
+  dbAddHistory(newH).then(() => localStorage.setItem('edu-history', JSON.stringify(history))).catch(syncFail);
   renderIOSelect(); renderIO();
   document.getElementById('io-qty').value = 1;
   document.getElementById('io-semester').value = '';
   document.getElementById('io-person').value = '';
   document.getElementById('io-note').value = '';
-  // 첫 상품으로 리셋
-  if (products.length) selectIOProduct(0);
+  // 방금 처리한 상품을 그대로 선택 유지 (같은 상품 연속 처리 편의)
+  selectIOProduct(pi, true);
   toast(currentIO === 'in' ? '📥 입고 처리되었습니다' : '📤 출고 처리되었습니다');
 }
 function renderIO() {
@@ -2274,17 +2246,15 @@ function renderIO() {
   const yearSel = document.getElementById('io-filter-year');
   if (yearSel && yearSel.options.length <= 1) {
     const years = [...new Set(history.map(h => {
-      const m = h.date.match(/(\d{4})\.(\d+)\.(\d+)/);
-      if (m) return m[1];
-      const cur = new Date().getFullYear();
-      return String(cur);
+      return histYear(h);
     }))].sort().reverse();
     years.forEach(y => { const o = document.createElement('option'); o.value=y; o.textContent=y+'년'; yearSel.appendChild(o); });
   }
 
   const tb = document.getElementById('io-table');
   let list = [...history].sort((a, b) => {
-    const parseD = d => {
+    const parseD = (d, hh) => {
+      const yy = hh && hh.created_at ? (new Date(hh.created_at).getFullYear() || 2026) : 2026;
       if (!d) return 0;
       // 2025.12.15. 09:00 형식
       let m = d.match(/(\d{4})\.(\d{1,2})\.(\d{1,2})/);
@@ -2295,14 +2265,14 @@ function renderIO() {
         let h = +m[4];
         if (m[3]==='오후' && h<12) h+=12;
         if (m[3]==='오전' && h===12) h=0;
-        return new Date(2026, +m[1]-1, +m[2], h, +m[5]).getTime();
+        return new Date(yy, +m[1]-1, +m[2], h, +m[5]).getTime();
       }
       // 03.31.오전09:31 등
       m = d.match(/(\d{2})\.(\d{2})\./);
-      if (m) return new Date(2026, +m[1]-1, +m[2]).getTime();
+      if (m) return new Date(yy, +m[1]-1, +m[2]).getTime();
       return 0;
     };
-    const dateDiff = parseD(b.date) - parseD(a.date);
+    const dateDiff = parseD(b.date, b) - parseD(a.date, a);
     if (dateDiff !== 0) return dateDiff;
     // 같은 날짜면 created_at 기준 정렬 (입고 후 출고 순)
     const ca = a.created_at ? new Date(a.created_at).getTime() : 0;
@@ -2316,9 +2286,7 @@ function renderIO() {
     if (typeF && h.type !== typeF) return false;
     if (semF && (h.semester||'') !== semF) return false;
     if (yearF) {
-      const m = h.date.match(/(\d{4})\.(\d+)\.(\d+)/);
-      const hYear = m ? m[1] : String(new Date().getFullYear());
-      if (hYear !== yearF) return false;
+      if (histYear(h) !== yearF) return false;
     }
     if (fromF || toF) {
       const year = new Date().getFullYear();
@@ -2335,7 +2303,7 @@ function renderIO() {
   if (cnt) cnt.textContent = `(${list.length}건)`;
   tb.innerHTML = list.map(h => {
     const p = products.find(p=>p.name===h.product);
-    const unit = h.qtyUnit || (p ? p.unit : '');
+    const unit = (h.qtyUnit === '낱개' ? '개' : h.qtyUnit) || (p ? p.unit : '');
     const semBadge = h.semester ? `<span class="badge" style="background:rgba(34,197,94,0.15);color:var(--success);font-family:monospace">${h.semester}</span>` : '-';
     const realIdx = [...history].reverse().indexOf(h);
     const origIdx = history.length - 1 - realIdx;
@@ -2360,7 +2328,7 @@ function renderStock() {
   // update category select
   const sel = document.getElementById('stock-cat');
   const cur = sel.value;
-  const CATS = ['용지','잉크','사무용품','케이블','PC주변기기','실험실습재료','기타'];
+  const CATS = [...new Set(['용지','잉크','사무용품','케이블','PC주변기기','실험실습재료','기타', ...products.filter(p=>!p.inactive).map(p=>p.cat).filter(Boolean)])];
   sel.innerHTML = '<option value="">전체 카테고리</option>' + CATS.map(c => `<option value="${c}" ${c===cur?'selected':''}>${c}</option>`).join('');
   const list = products.filter(p =>
     !p.inactive &&
@@ -2388,7 +2356,7 @@ function renderStock() {
       <td style="color:var(--text2)">${dispUnit}</td>
       <td><span class="badge ${badge}">${status}</span></td>
     </tr>`;
-  }).join('') || '<tr><td colspan="7" style="text-align:center;color:var(--text3);padding:24px">항목 없음</td></tr>';
+  }).join('') || '<tr><td colspan="11" style="text-align:center;color:var(--text3);padding:24px">항목 없음</td></tr>';
 }
 
 // ========== ALERTS ==========
@@ -2402,7 +2370,7 @@ function renderAlerts() {
       items.push({ cls: 'danger', icon: '🚨', title: `[품절] ${p.name}${p.model?' ['+p.model+']':''}${p.spec?' ('+p.spec+')':''}`, desc: `재고가 완전히 소진되었습니다. 즉시 발주가 필요합니다.${p.loc?' 위치: '+p.loc:''}`, time: '즉시 발주' });
     } else if (p.safe > 0 && p.qty <= p.safe) {
       lowStock.push(p);
-      items.push({ cls: 'warn', icon: '⚠️', title: `[부족] ${p.name}${p.model?' ['+p.model+']':''}${p.spec?' ('+p.spec+')':''}`, desc: `현재 ${p.qty}${p.unit} / 안전재고 ${p.safe}${p.unit}${p.loc?' — 위치: '+p.loc:''}`, time: '보충 필요' });
+      items.push({ cls: 'warn', icon: '⚠️', title: `[부족] ${p.name}${p.model?' ['+p.model+']':''}${p.spec?' ('+p.spec+')':''}`, desc: `현재 ${fmtQty(p)} / 안전재고 ${p.safe}${p.unit}${p.loc?' — 위치: '+p.loc:''}`, time: '보충 필요' });
     }
   });
   const alertHeader = outOfStock.length || lowStock.length
@@ -2463,12 +2431,12 @@ function getFilteredDays() {
 
 function renderStatsKPI() {
   const totalQty = products.reduce((s,p) => s+p.qty, 0);
-  const totalIn = history.filter(h=>h.type==='in').reduce((s,h)=>s+h.qty, 0);
-  const totalOut = history.filter(h=>h.type==='out').reduce((s,h)=>s+h.qty, 0);
+  const totalIn = history.filter(h=>h.type==='in').reduce((s,h)=>s+histBaseQty(h), 0);
+  const totalOut = history.filter(h=>h.type==='out').reduce((s,h)=>s+histBaseQty(h), 0);
   const lowCount = products.filter(p => p.safe > 0 && p.qty <= p.safe).length;
   const outCount = products.filter(p => p.qty === 0).length;
-  const today = new Date().toLocaleDateString('ko-KR', {month:'2-digit',day:'2-digit'});
-  const todayOut = history.filter(h=>h.type==='out' && h.date.startsWith(today)).reduce((s,h)=>s+h.qty,0);
+  const today = new Date().toLocaleDateString('ko-KR', {month:'2-digit',day:'2-digit'}).replace(/ /g,'');
+  const todayOut = history.filter(h=>h.type==='out' && h.date.startsWith(today)).reduce((s,h)=>s+histBaseQty(h),0);
   const kpi = document.getElementById('stats-kpi');
   kpi.innerHTML = `
     <div class="stat-card"><div class="stat-label">총 상품 종류</div><div class="stat-value">${products.length}</div><div class="stat-change up">종</div></div>
@@ -2520,8 +2488,8 @@ function drawBarChart(canvasId, labels, datasets, height) {
 
 function renderBarChart() {
   const days = getFilteredDays();
-  const ins = days.map(d => history.filter(h=>h.type==='in'&&h.date.startsWith(d)).reduce((s,h)=>s+h.qty,0));
-  const outs = days.map(d => history.filter(h=>h.type==='out'&&h.date.startsWith(d)).reduce((s,h)=>s+h.qty,0));
+  const ins = days.map(d => history.filter(h=>h.type==='in'&&h.date.startsWith(d)).reduce((s,h)=>s+histBaseQty(h),0));
+  const outs = days.map(d => history.filter(h=>h.type==='out'&&h.date.startsWith(d)).reduce((s,h)=>s+histBaseQty(h),0));
   drawBarChart('bar-canvas', days, [{label:'입고',data:ins},{label:'출고',data:outs}], 130);
 }
 
@@ -2559,8 +2527,8 @@ function renderPieChart() {
 
 function renderCatBarChart() {
   const cats = CATEGORIES.filter(c => products.some(p=>p.cat===c));
-  const ins = cats.map(c => history.filter(h=>h.type==='in'&&products.find(p=>p.name===h.product&&p.cat===c)).reduce((s,h)=>s+h.qty,0));
-  const outs = cats.map(c => history.filter(h=>h.type==='out'&&products.find(p=>p.name===h.product&&p.cat===c)).reduce((s,h)=>s+h.qty,0));
+  const ins = cats.map(c => history.filter(h=>h.type==='in'&&products.find(p=>p.name===h.product&&p.cat===c)).reduce((s,h)=>s+histBaseQty(h),0));
+  const outs = cats.map(c => history.filter(h=>h.type==='out'&&products.find(p=>p.name===h.product&&p.cat===c)).reduce((s,h)=>s+histBaseQty(h),0));
   const shortCats = cats.map(c => c.length > 5 ? c.slice(0,5) : c);
   drawBarChart('cat-bar-canvas', shortCats, [{label:'입고',data:ins},{label:'출고',data:outs}], 130);
 }
@@ -2578,7 +2546,7 @@ function renderMonthlyChart() {
     d.setMonth(d.getMonth()-i);
     months.push({ key: `${d.getFullYear()}.${String(d.getMonth()+1).padStart(2,'0')}`, label: `${d.getMonth()+1}월` });
   }
-  const outs = months.map(m => history.filter(h=>h.type==='out'&&h.date.startsWith(m.key.replace('.','.').slice(5-7))).reduce((s,h)=>s+h.qty,0));
+  const outs = months.map(m => history.filter(h=>h.type==='out'&&h.date.startsWith(m.key.replace('.','.').slice(5-7))).reduce((s,h)=>s+histBaseQty(h),0));
   // 월 파싱 개선 — date 형식: "MM.DD. HH:MM"
   const outs2 = months.map(m => {
     const [year, mon] = m.key.split('.');
@@ -2589,7 +2557,7 @@ function renderMonthlyChart() {
       const hDate = new Date();
       hDate.setFullYear(parseInt(year), parseInt(parts[1])-1, parseInt(parts[2]));
       return hDate.getFullYear()===parseInt(year) && hDate.getMonth()===parseInt(mon)-1;
-    }).reduce((s,h)=>s+h.qty,0);
+    }).reduce((s,h)=>s+histBaseQty(h),0);
   });
   const maxV = Math.max(...outs2, 1);
   const bw = (canvas.width - 60) / months.length;
@@ -2613,7 +2581,7 @@ function renderMonthlyChart() {
 function renderTopOut() {
   const el = document.getElementById('top-out-list');
   const counts = {};
-  history.filter(h=>h.type==='out').forEach(h => { counts[h.product] = (counts[h.product]||0)+h.qty; });
+  history.filter(h=>h.type==='out').forEach(h => { counts[h.product] = (counts[h.product]||0)+histBaseQty(h); });
   const sorted = Object.entries(counts).sort((a,b)=>b[1]-a[1]).slice(0,10);
   const max = sorted[0]?.[1]||1;
   el.innerHTML = sorted.map(([name,cnt],i) => `
@@ -2638,7 +2606,7 @@ function renderLowStock() {
     return `<div style="margin-bottom:8px">
       <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px">
         <span style="color:var(--text)">${p.name}${p.spec?' ('+p.spec+')':''}</span>
-        <span style="font-family:monospace;color:${color}">${p.qty}${p.unit}</span>
+        <span style="font-family:monospace;color:${color}">${fmtQty(p)}</span>
       </div>
       <div style="background:var(--border);border-radius:2px;height:4px">
         <div style="width:${p.qty===0?100:Math.max(5,ratio)}%;background:${color};height:4px;border-radius:2px"></div>
@@ -2656,8 +2624,8 @@ function renderStatsTable() {
   }
   let list = catF ? products.filter(p=>p.cat===catF) : [...products];
   list = list.map(p => {
-    const totalIn = history.filter(h=>h.type==='in'&&h.product===p.name).reduce((s,h)=>s+h.qty,0);
-    const totalOut = history.filter(h=>h.type==='out'&&h.product===p.name).reduce((s,h)=>s+h.qty,0);
+    const totalIn = history.filter(h=>h.type==='in'&&sameProd(h,p)).reduce((s,h)=>s+histBaseQty(h),0);
+    const totalOut = history.filter(h=>h.type==='out'&&sameProd(h,p)).reduce((s,h)=>s+histBaseQty(h),0);
     const rate = totalIn ? Math.round(totalOut/totalIn*100) : 0;
     return { ...p, totalIn, totalOut, rate };
   });
@@ -2757,7 +2725,7 @@ function submitBulkIn() {
     const p = products[b.pi];
     const person = b.person || globalPerson || '미입력';
     const semester = b.semester || globalSemester || '';
-    p.qty = Math.round((p.qty + b.qty) * 1000) / 1000;
+    adjustQty(p, b.qty);
     history.push({
       date: fmt(new Date()), type: 'in', product: p.name,
       model: p.model||'', spec: p.spec||'', qty: b.qty,
@@ -2775,7 +2743,7 @@ function submitBulkIn() {
     ...updatedProds.map(p => dbUpdateProduct(p)),
     dbAddHistoryBulk(newItems)
   ]).then(() => console.log('✅ 일괄 입고 Supabase 저장 완료'))
-    .catch(e => console.warn('Supabase bulk-in error:', e));
+    .catch(syncFail);
   bulkInList = [];
   renderBulkInList();
   renderDashboard();
@@ -2810,18 +2778,13 @@ function parsePasteIn() {
     const person    = usePerson ? (cols[colPerson] || '').trim() : '';
 
     // 기존 상품 매칭 (유사도)
-    // 확실한 경우(이름 동일, 또는 포함관계 + 모델번호 충돌 없음)만 자동 매칭.
-    // 애매하면 신규로 두고 '비슷한 상품'으로 제안만 해서 사용자가 직접 고르게 함.
-    const { pi, score, confident, candidates, viaAlias } = matchProduct(rawName, rawSpec);
-    const isNew = !confident;
+    const { pi, score } = matchProduct(rawName, rawSpec);
+    const isNew = (pi === -1 || score < 0.3);
 
     pasteInRows.push({
       rawName, rawSpec, qty, unit: unit||'개', person,
       matchedPi: isNew ? -1 : pi,
       isNew,
-      candidates,
-      viaAlias: !!viaAlias,
-      suggestPi: (isNew && pi >= 0 && score >= 0.3) ? pi : -1,
       excluded: false,
       newCat: guessCat(rawName),
       newUnit: unit||'개'
@@ -2834,20 +2797,8 @@ function parsePasteIn() {
 function matchProduct(rawName, rawSpec) {
   // 정규화: 괄호 제거, 공백 정리, 소문자
   const norm = s => s.replace(/\[.*?\]/g,'').replace(/\(.*?\)/g,'').replace(/\s+/g,' ').trim().toLowerCase();
-  // 0) 저장된 별칭과 정확히 같으면 바로 확정
-  const ak = aliasKey(rawName);
-  const al = aliases.find(a => a.key === ak);
-  if (al) {
-    const api = products.findIndex(p => p.code === al.code && !p.inactive);
-    if (api >= 0) return { pi: api, score: 1, confident: true, candidates: [api], viaAlias: true };
-  }
-
   const qn = norm(rawName);
-  // 숫자가 들어간 토큰(136d, 183, 19mm 등) = 모델번호/규격. 서로 다르면 다른 상품일 가능성이 높음
-  const codeTokens = s => new Set((s.replace(/\s+/g,'').match(/[a-z]*\d+(?:\.\d+)?[a-z]*/g) || []));
-  const qCodes = codeTokens(qn);
-  let bestPi = -1, bestScore = 0, bestExact = false;
-  const scored = [];
+  let bestPi = -1, bestScore = 0;
 
   products.forEach((p, pi) => {
     if (p.inactive) return;
@@ -2858,9 +2809,8 @@ function matchProduct(rawName, rawSpec) {
     let score = 0;
 
     // 완전 포함
-    const same = pn.replace(/\s+/g,'') === qn.replace(/\s+/g,'');
-    if (same) { score = 1.0; }
-    else if (qn.includes(pn) || pn.includes(qn)) { score = 0.85; }
+    if (pn === qn) { score = 1.0; }
+    else if ((pn.length >= 3 && qn.includes(pn)) || (qn.length >= 3 && pn.length >= 3 && pn.includes(qn))) { score = 0.85; }
     else {
       // 토큰 유사도
       const qt = qn.split(/\s+/);
@@ -2875,33 +2825,9 @@ function matchProduct(rawName, rawSpec) {
     // 규격 보너스
     if (rawSpec && ps && (ps.includes(rawSpec.toLowerCase()) || rawSpec.toLowerCase().includes(ps))) score += 0.05;
 
-    if (score > 0) scored.push({ pi, score });
-    if (score > bestScore) { bestScore = score; bestPi = pi; bestExact = same; }
+    if (score > bestScore) { bestScore = score; bestPi = pi; }
   });
-
-  // 자동 매칭은 확실할 때만
-  let confident = false;
-  if (bestPi >= 0) {
-    if (bestExact) confident = true;
-    else if (bestScore >= 0.85) {
-      const pCodes = codeTokens(norm(products[bestPi].name));
-      const conflict = [...qCodes].some(t => !pCodes.has(t)) || [...pCodes].some(t => !qCodes.has(t));
-      confident = !conflict;
-    }
-  }
-  const candidates = scored.sort((a, b) => b.score - a.score).slice(0, 5).map(c => c.pi);
-  return { pi: bestPi, score: bestScore, confident, candidates };
-}
-
-// 미리보기에서 매칭 대상을 직접 바꿈 (-1 = 신규 등록)
-function setPasteMatch(i, val) {
-  const r = pasteInRows[i];
-  const pi = parseInt(val);
-  r.matchedPi = pi;
-  r.isNew = pi < 0;
-  r.userChose = true;
-  r.viaAlias = false;
-  renderPasteInPreview();
+  return { pi: bestPi, score: bestScore };
 }
 
 function guessCat(name) {
@@ -2950,8 +2876,7 @@ function renderPasteInPreview() {
 
   status.textContent = `${pasteInRows.length}행 인식됨`;
   document.getElementById('pi-stat-matched').textContent = `🟢 기존 상품 ${matched}건`;
-  const toCheck = visible.filter(r => r.isNew && r.suggestPi >= 0 && !r.userChose).length;
-  document.getElementById('pi-stat-new').textContent = `🟡 신규 상품 ${newProds}건` + (toCheck ? ` (⚠️ 비슷한 상품 있음 ${toCheck}건 — 확인해 주세요)` : '');
+  document.getElementById('pi-stat-new').textContent = `🟡 신규 상품 ${newProds}건`;
   const skipEl = document.getElementById('pi-stat-skip');
   if (skipped) { skipEl.style.display=''; skipEl.textContent = `⛔ 제외 ${skipped}건`; }
   else { skipEl.style.display='none'; }
@@ -2965,27 +2890,16 @@ function renderPasteInPreview() {
 
     const badge = r.excluded ? '<span style="color:var(--text3)">⛔</span>'
       : r.isNew ? '<span style="background:rgba(245,158,11,0.2);color:var(--warning);border-radius:4px;padding:1px 6px;font-size:10px">신규</span>'
-      : `<span style="background:rgba(34,197,94,0.15);color:var(--success);border-radius:4px;padding:1px 6px;font-size:10px">매칭${r.viaAlias && !r.userChose ? '·별칭' : ''}</span>`;
-
-    // 매칭 대상 선택 드롭다운: 신규 등록 + 비슷한 상품 후보 (+ 현재 선택)
-    const optPis = [...(r.candidates || [])];
-    if (r.matchedPi >= 0 && !optPis.includes(r.matchedPi)) optPis.unshift(r.matchedPi);
-    const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
-    const matchSelect = `<select onchange="setPasteMatch(${i}, this.value)" style="max-width:240px;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:2px 4px;color:var(--text);font-size:11px;outline:none">
-        <option value="-1"${r.matchedPi < 0 ? ' selected' : ''}>🆕 신규 상품으로 등록</option>
-        ${optPis.map(pi => `<option value="${pi}"${pi === r.matchedPi ? ' selected' : ''}>✅ ${esc(products[pi].name)}${products[pi].spec ? ' · ' + esc(products[pi].spec) : ''}</option>`).join('')}
-      </select>`;
-    const suggestHint = (r.isNew && r.suggestPi >= 0 && !r.userChose)
-      ? `<div style="font-size:10px;color:var(--warning);margin-top:3px">⚠️ 비슷한 상품: ${esc(products[r.suggestPi].name)} — 같은 상품이면 위에서 선택</div>` : '';
+      : '<span style="background:rgba(34,197,94,0.15);color:var(--success);border-radius:4px;padding:1px 6px;font-size:10px">매칭</span>';
 
     let matchCell, unitCell, catCell;
     if (matched_p) {
-      matchCell = matchSelect;
+      matchCell = `<span style="color:var(--success);font-size:11px">✅</span> ${matched_p.name}${matched_p.spec ? ` <span style="color:var(--text3)">${matched_p.spec}</span>` : ''}`;
       unitCell  = `<span style="color:var(--text2)">${matched_p.unit}</span>`;
       catCell   = `<span style="color:var(--text3)">${matched_p.cat||'-'}</span>`;
     } else {
       const catSel = CATS.map(c => `<option value="${c}"${c===r.newCat?' selected':''}>${c}</option>`).join('');
-      matchCell = matchSelect + suggestHint;
+      matchCell = `<span style="color:var(--warning);font-size:11px">🆕</span> 신규 등록`;
       unitCell  = `<input type="text" value="${r.newUnit}" onchange="pasteInRows[${i}].newUnit=this.value" style="width:48px;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:2px 6px;color:var(--text);font-size:11px;outline:none">`;
       catCell   = `<select onchange="pasteInRows[${i}].newCat=this.value" style="background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:2px 4px;color:var(--text);font-size:11px;outline:none">${catSel}</select>`;
     }
@@ -3025,7 +2939,7 @@ function confirmPasteIn() {
   const active = pasteInRows.filter(r => !r.excluded);
   if (!active.length) { toast('❌ 처리할 항목이 없습니다'); return; }
 
-  let inCount = 0, newCount = 0, aliasCount = 0;
+  let inCount = 0, newCount = 0;
   const prevLen = history.length;
   const updatedPis = [];
 
@@ -3036,12 +2950,10 @@ function confirmPasteIn() {
     if (!r.isNew && r.matchedPi >= 0) {
       // 기존 상품 재고 증가
       const p = products[r.matchedPi];
-      p.qty = Math.round((p.qty + r.qty) * 1000) / 1000;
+      adjustQty(p, r.qty);
       history.push({ date: fmt(new Date()), type: 'in', product: p.name, model: p.model||'', spec: p.spec||'', qty: r.qty, qtyUnit: p.unit, person, semester, note: r.rawSpec||'', created_at: new Date().toISOString() });
       updatedPis.push(r.matchedPi);
       inCount++;
-      // 사용자가 직접 기존 상품을 골랐으면 이 이름을 별칭으로 기억 → 다음부터 자동 매칭
-      if (r.userChose && addAlias(r.rawName, p.code)) aliasCount++;
     } else {
       // 신규 상품 등록 후 입고
       const cat  = r.newCat || 'ETC';
@@ -3065,7 +2977,7 @@ function confirmPasteIn() {
     ...updatedProds.map(p => dbUpdateProduct(p)),
     dbAddHistoryBulk(newHistItems)
   ]).then(() => console.log('✅ 붙여넣기 입고 Supabase 저장 완료'))
-    .catch(e => console.warn('Supabase paste-in error:', e));
+    .catch(syncFail);
 
   pasteInRows = [];
   document.getElementById('pi-paste-area').value = '';
@@ -3074,7 +2986,7 @@ function confirmPasteIn() {
   closeModal('modal-paste-in');
   renderDashboard();
   renderBulkInList();
-  toast(`✅ ${inCount}건 입고 완료${newCount ? ` (신규 ${newCount}개 상품 등록)` : ''}${aliasCount ? ` · 다른 이름 ${aliasCount}개 기억함` : ''}`);
+  toast(`✅ ${inCount}건 입고 완료${newCount ? ` (신규 ${newCount}개 상품 등록)` : ''}`);
 }
 
 // ========== 일괄 출고 ==========
@@ -3142,7 +3054,7 @@ function submitBulkOut() {
   bulkList.forEach(b => {
     const p = products[b.pi];
     if (p.qty < b.qty) { fail++; return; }
-    p.qty = Math.round((p.qty - b.qty) * 1000) / 1000;
+    adjustQty(p, -b.qty);
     history.push({ date: fmt(new Date()), type: 'out', product: p.name, model: p.model||'', spec: p.spec||'', qty: b.qty, qtyUnit: p.unit, person: b.person||'미입력', note: b.note });
     updatedPis.push(b.pi);
     ok++;
@@ -3154,7 +3066,7 @@ function submitBulkOut() {
   Promise.all([
     ...updatedProds.map(p => dbUpdateProduct(p)),
     dbAddHistoryBulk(newItems)
-  ]).catch(e => console.warn('Supabase bulk error:', e));
+  ]).catch(syncFail);
   bulkList = [];
   renderBulkList();
   toast(fail ? `✅ ${ok}건 처리 완료 (${fail}건 재고 부족)` : `✅ ${ok}건 일괄 출고 완료`);
@@ -3433,7 +3345,7 @@ function confirmUpload() {
   Promise.all([
     ...uniquePis.map(pi => dbUpdateProduct(products[pi])),
     dbAddHistoryBulk(newItems)
-  ]).catch(e => console.warn('Supabase upload error:', e));
+  ]).catch(syncFail);
   closeModal('bulk-upload');
   resetUpload();
   renderIO();
@@ -3462,45 +3374,39 @@ async function deleteSelectedIO() {
   if (!confirm(`선택한 ${checked.length}건을 삭제할까요?\n삭제된 입출고 내역만큼 재고 수량도 자동으로 복구돼요.`)) return;
 
   const idxs = [...checked].map(c => parseInt(c.dataset.idx)).sort((a,b) => b-a);
-  const toDelete = idxs.map(i => history[i]);
+  const toDelete = idxs.map(i => history[i]).filter(Boolean);
 
-  // 재고 수량 복구 — 입고 삭제 시 qty 감소, 출고 삭제 시 qty 증가
+  // 재고 수량 복구 — 입고 삭제 시 감소, 출고 삭제 시 증가 (낱개 기록은 낱개 단위로 계산)
   const updatedProducts = [];
   toDelete.forEach(h => {
-    const p = products.find(p => p.name === h.product);
+    const p = findProductForHistory(h);
     if (!p) return;
-    // 낱개 단위로 저장된 이력이면 박스 단위로 환산
-    const unitQty = (h.qtyUnit === '개' && p.pcs && p.pcs > 0) ? h.qty / p.pcs : h.qty;
-    if (h.type === 'in') {
-      p.qty = Math.round((p.qty - unitQty) * 1000) / 1000;
-    } else {
-      p.qty = Math.round((p.qty + unitQty) * 1000) / 1000;
-    }
-    if (!updatedProducts.find(up => up.code === p.code)) {
-      updatedProducts.push(p);
-    }
+    const sign = h.type === 'in' ? -1 : 1;
+    if (isPcsRecord(h, p)) adjustQty(p, sign * h.qty, true);
+    else adjustQty(p, sign * h.qty);
+    if (!updatedProducts.includes(p)) updatedProducts.push(p);
   });
 
   // history에서 제거
   idxs.forEach(i => history.splice(i, 1));
-
-  // localStorage 저장
   localStorage.setItem('edu-products', JSON.stringify(products));
   localStorage.setItem('edu-history', JSON.stringify(history));
 
-  // Supabase 저장
+  // Supabase: id가 있으면 그 1건만 삭제 (예전엔 날짜+상품+수량이 같은 이력이 전부 지워질 수 있었음)
+  let failed = 0;
   for (const h of toDelete) {
     try {
-      await sbClient.from('inventory_history')
-        .delete()
-        .eq('date', h.date)
-        .eq('product', h.product)
-        .eq('qty', h.qty);
-    } catch(e) { console.warn('Supabase 삭제 실패:', e); }
+      let q = sbClient.from('inventory_history').delete();
+      if (h.id) q = q.eq('id', h.id);
+      else q = q.eq('date', h.date).eq('product', h.product).eq('type', h.type).eq('qty', h.qty).eq('spec', h.spec||'');
+      const { error } = await q;
+      if (error) throw error;
+    } catch(e) { failed++; console.warn('Supabase 삭제 실패:', e); }
   }
   for (const p of updatedProducts) {
-    await dbUpdateProduct(p).catch(e => console.warn('Supabase qty 복구 실패:', e));
+    await dbUpdateProduct(p).catch(syncFail);
   }
+  if (failed) toast(`⚠️ ${failed}건은 서버에서 삭제하지 못했어요`);
 
   const allCb = document.getElementById('io-check-all');
   if (allCb) allCb.checked = false;
@@ -3508,7 +3414,7 @@ async function deleteSelectedIO() {
   renderIO();
   renderDashboard();
   renderStock();
-  toast(`🗑️ ${idxs.length}건 삭제 및 재고 수량 복구 완료`);
+  if (!failed) toast(`🗑️ ${idxs.length}건 삭제 및 재고 수량 복구 완료`);
 }
 
 // ========== 연간 장부 PDF ==========
@@ -3517,14 +3423,10 @@ function exportYearlyPDF() {
   const year = yearSel?.value || String(new Date().getFullYear());
   if (!year) { toast('❌ 연도를 먼저 선택해주세요'); return; }
 
-  const filtered = [...history].filter(h => {
-    const m = h.date.match(/(\d{4})\.(\d+)\.(\d+)/);
-    const hYear = m ? m[1] : String(new Date().getFullYear());
-    return hYear === year;
-  });
+  const filtered = [...history].filter(h => histYear(h) === year);
 
-  const totalIn = filtered.filter(h=>h.type==='in').reduce((s,h)=>s+h.qty,0);
-  const totalOut = filtered.filter(h=>h.type==='out').reduce((s,h)=>s+h.qty,0);
+  const totalIn = filtered.filter(h=>h.type==='in').reduce((s,h)=>s+histBaseQty(h),0);
+  const totalOut = filtered.filter(h=>h.type==='out').reduce((s,h)=>s+histBaseQty(h),0);
 
   const rows = filtered.map(h => {
     const semBadge = h.semester ? `<span style="background:#dcfce7;color:#166534;border-radius:3px;padding:1px 5px;font-size:10px;font-family:monospace">${h.semester}</span>` : '';
@@ -3638,7 +3540,7 @@ function carryOverStock() {
   localStorage.setItem('edu-products', JSON.stringify(products));
   localStorage.setItem('edu-history', JSON.stringify(history));
   const carryItems = history.filter(h => h.person === '연도이월' && h.date.startsWith(carryDate));
-  dbAddHistoryBulk(carryItems).catch(e => console.warn('Supabase carry error:', e));
+  dbAddHistoryBulk(carryItems).catch(syncFail);
 
   // 연도 필터 초기화 (새 연도 반영)
   const yearSel = document.getElementById('io-filter-year');
@@ -3832,7 +3734,7 @@ async function applyAudit() {
     ...diffs.map(d => dbUpdateProduct(products[d.pi])),
     dbAddHistoryBulk(auditNewHistory)
   ]).then(() => console.log('✅ 실사 반영 Supabase 저장 완료'))
-    .catch(e => console.warn('Supabase 실사 저장 실패:', e));
+    .catch(syncFail);
 
   // 실사 이력 저장
   const catF = document.getElementById('audit-cat-filter')?.value || '전체';
@@ -3957,7 +3859,7 @@ function filterAlerts(type) {
 function toggleProductActive(i) {
   products[i].inactive = !products[i].inactive;
   localStorage.setItem('edu-products', JSON.stringify(products));
-  dbUpdateProduct(products[i]).catch(e => console.warn('Supabase 비활성화 실패:', e));
+  dbUpdateProduct(products[i]).catch(syncFail);
   renderProducts();
   toast(products[i].inactive ? '🔒 비활성 처리됐습니다' : '✅ 활성화됐습니다');
 }
@@ -4019,10 +3921,6 @@ async function initApp() {
     console.warn('Supabase 연결 실패, localStorage 사용:', e);
   }
 
-  // 상품 별칭 불러오기
-  try { aliases = await dbLoadAliases(); console.log('✅ 별칭', aliases.length, '개'); }
-  catch(e) { console.warn('별칭 로드 실패:', e); }
-
   // 실사 진행 중 데이터 복원
   try {
     const sbAudit = await dbLoadAuditData();
@@ -4033,6 +3931,18 @@ async function initApp() {
     }
   } catch(e) { console.warn('실사 데이터 로드 실패:', e); }
 
+  // 코드가 비어있는 상품 보정 (서버에서 같은 code끼리 덮어써지는 문제 방지)
+  try {
+    const noCode = products.filter(p => !p.code);
+    if (noCode.length) {
+      console.warn('코드 없는 상품', noCode.length, '개 → 자동 코드 부여');
+      try { await sbClient.from('inventory_products').delete().eq('code', ''); } catch(_) {}
+      for (const p of noCode) { p.code = nextPasteCode(p.cat); }
+      localStorage.setItem('edu-products', JSON.stringify(products));
+      for (const p of noCode) { await dbUpdateProduct(p).catch(syncFail); }
+    }
+  } catch(e) { console.warn('코드 보정 실패:', e); }
+
   // 히스토리 model·spec 보완
   history = history.map(h => {
     if (!h.model && !h.spec) {
@@ -4042,6 +3952,13 @@ async function initApp() {
     }
     return h;
   });
+
+  try {
+    const keys = new Set(products.map(p => p.name + '|' + (p.spec||'')));
+    const names = new Set(products.map(p => p.name));
+    const miss = [...new Set(history.filter(h => h.spec ? !keys.has(h.product + '|' + h.spec) : !names.has(h.product)).map(h => h.product + (h.spec ? ' | ' + h.spec : '')))];
+    if (miss.length) console.warn('이력에는 있지만 상품 목록에 없는 물품 ' + miss.length + '종:\n' + miss.join('\n'));
+  } catch(_) {}
 
   document.getElementById('supa-loading')?.remove();
   document.getElementById('now-date').textContent = new Date().toLocaleDateString('ko-KR', {year:'numeric',month:'long',day:'numeric'});
