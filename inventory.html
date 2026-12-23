@@ -695,6 +695,13 @@ function histYear(h) {
     <div class="nav-item" onclick="goto('log')">
       <span class="icon">📝</span><span>이력 로그</span>
     </div>
+    <div class="nav-label">데이터</div>
+    <div class="nav-item" onclick="backupData()" title="상품·이력 전체를 파일로 저장">
+      <span class="icon">💾</span><span>백업 받기</span>
+    </div>
+    <div class="nav-item" onclick="reloadFromServer()" title="다른 PC에서 바뀐 내용을 최신으로 맞춤">
+      <span class="icon">🔄</span><span>새로 불러오기</span>
+    </div>
   </nav>
 
   <main>
@@ -760,6 +767,7 @@ function histYear(h) {
               <input type="checkbox" id="show-inactive" onchange="renderProducts()" style="cursor:pointer">
               비활성 포함
             </label>
+          <button class="btn btn-secondary" onclick="openSafeBulk()">🛡️ 안전재고 일괄 설정</button>
           <button class="btn btn-primary" onclick="openModal('add-product')">+ 상품 등록</button>
         </div>
         <table>
@@ -834,7 +842,7 @@ function histYear(h) {
           </div>
           <div>
             <label>수령인</label>
-            <input class="form-input" type="text" id="io-person" placeholder="수령인 이름">
+            <input class="form-input" type="text" id="io-person" placeholder="수령인 이름" list="person-list" autocomplete="off">
           </div>
           <div>
             <label>비고</label>
@@ -1099,7 +1107,7 @@ function histYear(h) {
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <div style="display:flex;gap:6px;align-items:center">
             <label style="font-size:12px;color:var(--text2)">수령인</label>
-            <input type="text" id="bulkin-person-global" placeholder="공통 수령인 (선택)" style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:5px 10px;color:var(--text);font-family:inherit;font-size:13px;outline:none;width:130px">
+            <input type="text" id="bulkin-person-global" placeholder="공통 수령인 (선택)" list="person-list" autocomplete="off" style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:5px 10px;color:var(--text);font-family:inherit;font-size:13px;outline:none;width:130px">
           </div>
           <div style="display:flex;gap:6px;align-items:center">
             <label style="font-size:12px;color:var(--text2)">학기</label>
@@ -1253,6 +1261,31 @@ function histYear(h) {
     <div class="modal-actions">
       <button class="btn btn-secondary" onclick="closeModal('add-product')">취소</button>
       <button class="btn btn-primary" onclick="addProduct()">등록</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: 안전재고 일괄 설정 -->
+<div class="modal-bg" id="modal-safe-bulk">
+  <div class="modal" style="width:780px;max-width:95vw;max-height:90vh;overflow-y:auto">
+    <div class="modal-title">안전재고 일괄 설정</div>
+    <div style="font-size:12px;color:var(--text2);margin-bottom:10px;line-height:1.7">
+      재고가 안전재고 <b>이하</b>가 되면 '알림'에 부족으로 표시돼요. 0이면 알림을 쓰지 않는 상품이에요.<br>
+      수량은 상품의 기본 단위(박스로 입고하는 상품은 박스) 기준이에요.
+      <b>추천값 채우기</b>는 최근 3개월 출고량의 월 평균으로, 안전재고가 0인 상품만 채워요.
+    </div>
+    <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+      <input class="form-input" id="sb-search" placeholder="상품 검색" oninput="filterSafeBulk()" style="flex:1;min-width:160px">
+      <label style="font-size:12px;color:var(--text2);display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="sb-only-out" onchange="filterSafeBulk()"> 최근 출고 있는 것만</label>
+      <button class="btn btn-secondary" onclick="fillSafeRecommended()">📈 추천값 채우기</button>
+    </div>
+    <table>
+      <thead><tr><th>상품</th><th>현재 재고</th><th>월 평균 출고(3개월)</th><th style="width:110px">안전재고</th></tr></thead>
+      <tbody id="sb-body"></tbody>
+    </table>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" onclick="closeModal('safe-bulk')">취소</button>
+      <button class="btn btn-primary" onclick="saveSafeBulk()">저장</button>
     </div>
   </div>
 </div>
@@ -1433,7 +1466,7 @@ function histYear(h) {
 
 <script>
 // ========== STATE ==========
-const DATA_VERSION = 'v90-fixes';
+const DATA_VERSION = 'v91-tools';
 if (localStorage.getItem('edu-version') !== DATA_VERSION) {
   // 버전이 바뀌어도 기존 데이터는 유지 — 버전 번호만 업데이트
   localStorage.setItem('edu-version', DATA_VERSION);
@@ -1947,11 +1980,13 @@ function renderProducts() {
   const catF = document.getElementById('product-cat-filter')?.value || '';
   // 카테고리 옵션 자동 생성
   const catSel = document.getElementById('product-cat-filter');
-  if (catSel && catSel.options.length <= 1) {
-    CATEGORIES.forEach(c => {
-      const o = document.createElement('option');
-      o.value = c; o.textContent = c; catSel.appendChild(o);
-    });
+  if (catSel) {
+    const allCats = [...new Set([...CATEGORIES, ...products.map(p => p.cat).filter(Boolean)])];
+    if (catSel.options.length - 1 !== allCats.length) {
+      const keep = catSel.value;
+      catSel.innerHTML = '<option value="">전체 카테고리</option>' + allCats.map(c => `<option value="${c}">${c}</option>`).join('');
+      catSel.value = keep;
+    }
   }
   const tb = document.getElementById('product-table');
   const showInactive = document.getElementById('show-inactive')?.checked || false;
@@ -2077,6 +2112,7 @@ function getIOProductLabel(p) {
 let ioDropdownOpen = false;
 
 function renderIOSelect() {
+  refreshPersonList();
   if (products.length) {
     document.getElementById('io-product').value = '0';
     document.getElementById('io-product-search').value = getIOProductLabel(products[0]);
@@ -2652,6 +2688,7 @@ function renderStatsTable() {
 
 // ========== 일괄 입고 ==========
 function renderBulkIn() {
+  refreshPersonList();
   renderBulkInList();
 }
 function renderBulkInSearch() {
@@ -2700,7 +2737,7 @@ function renderBulkInList() {
       <td><input type="number" min="1" value="${b.qty}" oninput="bulkInList[${i}].qty=parseInt(this.value)||1"
         style="width:70px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:4px 8px;color:var(--text);font-family:inherit;font-size:13px;outline:none"></td>
       <td style="color:var(--text2)">${p.unit}</td>
-      <td><input type="text" placeholder="수령인" value="${b.person}" oninput="bulkInList[${i}].person=this.value"
+      <td><input type="text" placeholder="수령인" list="person-list" value="${b.person}" oninput="bulkInList[${i}].person=this.value"
         style="width:90px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:4px 8px;color:var(--text);font-family:inherit;font-size:13px;outline:none"></td>
       <td><select oninput="bulkInList[${i}].semester=this.value"
         style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:4px 6px;color:var(--text);font-family:inherit;font-size:12px;outline:none">
@@ -2778,11 +2815,14 @@ function parsePasteIn() {
     const person    = usePerson ? (cols[colPerson] || '').trim() : '';
 
     // 기존 상품 매칭 (유사도)
-    const { pi, score } = matchProduct(rawName, rawSpec);
+    const cands = matchCandidates(rawName, rawSpec, 5);
+    const pi = cands.length ? cands[0].pi : -1;
+    const score = cands.length ? cands[0].score : 0;
     const isNew = (pi === -1 || score < 0.3);
 
     pasteInRows.push({
       rawName, rawSpec, qty, unit: unit||'개', person,
+      cands, score, checked: false,
       matchedPi: isNew ? -1 : pi,
       isNew,
       excluded: false,
@@ -2794,40 +2834,36 @@ function parsePasteIn() {
   renderPasteInPreview();
 }
 
-function matchProduct(rawName, rawSpec) {
+// 후보 상품을 점수순으로 (최대 n개)
+function matchCandidates(rawName, rawSpec, n) {
   // 정규화: 괄호 제거, 공백 정리, 소문자
   const norm = s => s.replace(/\[.*?\]/g,'').replace(/\(.*?\)/g,'').replace(/\s+/g,' ').trim().toLowerCase();
   const qn = norm(rawName);
-  let bestPi = -1, bestScore = 0;
-
+  const out = [];
   products.forEach((p, pi) => {
     if (p.inactive) return;
     const pn = norm(p.name);
     const pm = norm(p.model||'');
     const ps = norm(p.spec||'');
-
     let score = 0;
-
-    // 완전 포함
     if (pn === qn) { score = 1.0; }
     else if ((pn.length >= 3 && qn.includes(pn)) || (qn.length >= 3 && pn.length >= 3 && pn.includes(qn))) { score = 0.85; }
     else {
-      // 토큰 유사도
       const qt = qn.split(/\s+/);
       const pt = pn.split(/\s+/);
       const common = qt.filter(t => pt.some(pp => pp.includes(t) || t.includes(pp)));
-      if (qt.length && pt.length) {
-        score = common.length / Math.max(qt.length, pt.length) * 0.75;
-      }
-      // 모델 매칭 보너스
+      if (qt.length && pt.length) score = common.length / Math.max(qt.length, pt.length) * 0.75;
       if (pm && (qn.includes(pm) || rawSpec.toLowerCase().includes(pm))) score += 0.1;
     }
-    // 규격 보너스
     if (rawSpec && ps && (ps.includes(rawSpec.toLowerCase()) || rawSpec.toLowerCase().includes(ps))) score += 0.05;
-
-    if (score > bestScore) { bestScore = score; bestPi = pi; }
+    if (score > 0) out.push({ pi, score });
   });
-  return { pi: bestPi, score: bestScore };
+  out.sort((x, y) => y.score - x.score);
+  return out.slice(0, n || 5);
+}
+function matchProduct(rawName, rawSpec) {
+  const c = matchCandidates(rawName, rawSpec, 1)[0];
+  return c ? { pi: c.pi, score: c.score } : { pi: -1, score: 0 };
 }
 
 function guessCat(name) {
@@ -2856,6 +2892,15 @@ function nextPasteCode(cat) {
   return `${prefix}-${String(next).padStart(3,'0')}`;
 }
 
+function setPasteMatch(i, val) {
+  const r = pasteInRows[i]; const v = parseInt(val);
+  if (!r) return;
+  if (v < 0 || isNaN(v)) { r.isNew = true; r.matchedPi = -1; }
+  else { r.isNew = false; r.matchedPi = v; }
+  r.checked = true;
+  renderPasteInPreview();
+}
+
 function renderPasteInPreview() {
   const wrap = document.getElementById('pi-preview-wrap');
   const body = document.getElementById('pi-preview-body');
@@ -2870,6 +2915,20 @@ function renderPasteInPreview() {
   }
 
   const visible = pasteInRows.filter(r => !r.excluded);
+  const needCheck = r => !r.excluded && !r.isNew && !r.checked && (r.score||0) < 0.9;
+  const dupMap = new Map();
+  visible.filter(r => !r.isNew && r.matchedPi >= 0).forEach(r => dupMap.set(r.matchedPi, (dupMap.get(r.matchedPi)||0) + 1));
+  const checkCount = pasteInRows.filter(needCheck).length;
+  const dupCount = [...dupMap.values()].filter(v => v > 1).length;
+  let chkEl = document.getElementById('pi-stat-check');
+  if (!chkEl) {
+    chkEl = document.createElement('span');
+    chkEl.id = 'pi-stat-check';
+    chkEl.style.cssText = 'font-size:11px;background:rgba(239,68,68,0.15);color:var(--danger);padding:2px 8px;border-radius:12px;margin-left:6px';
+    document.getElementById('pi-stat-new').after(chkEl);
+  }
+  chkEl.style.display = (checkCount || dupCount) ? '' : 'none';
+  chkEl.textContent = `🔴 확인 필요 ${checkCount}건${dupCount ? ` · 중복 매칭 ${dupCount}종` : ''}`;
   const matched = visible.filter(r => !r.isNew).length;
   const newProds = visible.filter(r => r.isNew).length;
   const skipped  = pasteInRows.filter(r => r.excluded).length;
@@ -2885,21 +2944,31 @@ function renderPasteInPreview() {
   const catOpts = CATS.map(c => `<option value="${c}">${c}</option>`).join('');
 
   body.innerHTML = pasteInRows.map((r, i) => {
-    const bg = r.excluded ? 'opacity:0.4' : '';
+    const nc = needCheck(r);
+    const isDup = !r.excluded && !r.isNew && r.matchedPi >= 0 && dupMap.get(r.matchedPi) > 1;
+    const bg = r.excluded ? 'opacity:0.4' : (nc || isDup ? 'background:rgba(239,68,68,0.07)' : '');
     const matched_p = r.matchedPi >= 0 ? products[r.matchedPi] : null;
 
     const badge = r.excluded ? '<span style="color:var(--text3)">⛔</span>'
       : r.isNew ? '<span style="background:rgba(245,158,11,0.2);color:var(--warning);border-radius:4px;padding:1px 6px;font-size:10px">신규</span>'
+      : nc ? '<span style="background:rgba(239,68,68,0.2);color:var(--danger);border-radius:4px;padding:1px 6px;font-size:10px">확인</span>'
       : '<span style="background:rgba(34,197,94,0.15);color:var(--success);border-radius:4px;padding:1px 6px;font-size:10px">매칭</span>';
 
     let matchCell, unitCell, catCell;
+    const candSel = (r.cands && r.cands.length && !r.excluded)
+      ? `<select onchange="setPasteMatch(${i}, this.value)" style="max-width:240px;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:2px 4px;color:var(--text);font-size:11px;outline:none;margin-top:3px">`
+        + r.cands.map(c => { const cp = products[c.pi]; return `<option value="${c.pi}"${(!r.isNew && c.pi===r.matchedPi)?' selected':''}>${cp.name}${cp.model?' ['+cp.model+']':''}${cp.spec?' ('+cp.spec+')':''} · ${Math.round(c.score*100)}%</option>`; }).join('')
+        + `<option value="-1"${r.isNew?' selected':''}>🆕 신규 상품으로 등록</option></select>`
+      : '';
+    const okBtn = nc ? ` <button onclick="pasteInRows[${i}].checked=true;renderPasteInPreview()" style="background:var(--surface2);border:1px solid var(--border);border-radius:4px;color:var(--success);font-size:11px;padding:1px 6px;cursor:pointer" title="이 매칭이 맞아요">✓ 맞아요</button>` : '';
+    const dupMsg = isDup ? '<div style="color:var(--danger);font-size:10px">⚠ 같은 상품에 여러 줄이 매칭됨</div>' : '';
     if (matched_p) {
-      matchCell = `<span style="color:var(--success);font-size:11px">✅</span> ${matched_p.name}${matched_p.spec ? ` <span style="color:var(--text3)">${matched_p.spec}</span>` : ''}`;
+      matchCell = `<span style="color:var(--success);font-size:11px">✅</span> ${matched_p.name}${matched_p.spec ? ` <span style="color:var(--text3)">${matched_p.spec}</span>` : ''}${okBtn}${dupMsg}<div>${candSel}</div>`;
       unitCell  = `<span style="color:var(--text2)">${matched_p.unit}</span>`;
       catCell   = `<span style="color:var(--text3)">${matched_p.cat||'-'}</span>`;
     } else {
       const catSel = CATS.map(c => `<option value="${c}"${c===r.newCat?' selected':''}>${c}</option>`).join('');
-      matchCell = `<span style="color:var(--warning);font-size:11px">🆕</span> 신규 등록`;
+      matchCell = `<span style="color:var(--warning);font-size:11px">🆕</span> 신규 등록<div>${candSel}</div>`;
       unitCell  = `<input type="text" value="${r.newUnit}" onchange="pasteInRows[${i}].newUnit=this.value" style="width:48px;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:2px 6px;color:var(--text);font-size:11px;outline:none">`;
       catCell   = `<select onchange="pasteInRows[${i}].newCat=this.value" style="background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:2px 4px;color:var(--text);font-size:11px;outline:none">${catSel}</select>`;
     }
@@ -2918,7 +2987,7 @@ function renderPasteInPreview() {
       </td>
       <td style="padding:7px 10px">${unitCell}</td>
       <td style="padding:7px 10px">
-        <input type="text" placeholder="수령인" value="${r.person}" onchange="pasteInRows[${i}].person=this.value"
+        <input type="text" placeholder="수령인" list="person-list" value="${r.person}" onchange="pasteInRows[${i}].person=this.value"
           style="width:80px;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:2px 6px;color:var(--text);font-size:11px;outline:none">
       </td>
       <td style="padding:7px 10px;font-size:11px">${catCell}</td>
@@ -2938,6 +3007,13 @@ function confirmPasteIn() {
   const globalSemester = document.getElementById('bulkin-semester-global')?.value         || '';
   const active = pasteInRows.filter(r => !r.excluded);
   if (!active.length) { toast('❌ 처리할 항목이 없습니다'); return; }
+  const _unchecked = active.filter(r => !r.isNew && !r.checked && (r.score||0) < 0.9).length;
+  const _dm = new Map(); active.filter(r => !r.isNew && r.matchedPi >= 0).forEach(r => _dm.set(r.matchedPi, (_dm.get(r.matchedPi)||0)+1));
+  const _dups = [...(_dm.values())].filter(v => v > 1).length;
+  if (_unchecked || _dups) {
+    const msg = [_unchecked ? `매칭이 불확실한 줄 ${_unchecked}건` : '', _dups ? `같은 상품에 중복 매칭된 상품 ${_dups}종` : ''].filter(Boolean).join(', ');
+    if (!confirm(`${msg}이(가) 있어요.\n잘못 입고될 수 있으니 목록에서 확인한 뒤 진행하는 걸 권장해요.\n\n그래도 입고할까요?`)) return;
+  }
 
   let inCount = 0, newCount = 0;
   const prevLen = history.length;
@@ -2991,6 +3067,7 @@ function confirmPasteIn() {
 
 // ========== 일괄 출고 ==========
 function renderBulkOut() {
+  refreshPersonList();
   renderBulkList();
 }
 function renderBulkSearch() {
@@ -3038,7 +3115,7 @@ function renderBulkList() {
       <td><input type="number" min="1" value="${b.qty}" oninput="bulkList[${i}].qty=parseInt(this.value)||1"
         style="width:70px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:4px 8px;color:var(--text);font-family:inherit;font-size:13px;outline:none"></td>
       <td style="color:var(--text2)">${p.unit}</td>
-      <td><input type="text" placeholder="수령인" value="${b.person}" oninput="bulkList[${i}].person=this.value"
+      <td><input type="text" placeholder="수령인" list="person-list" value="${b.person}" oninput="bulkList[${i}].person=this.value"
         style="width:90px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:4px 8px;color:var(--text);font-family:inherit;font-size:13px;outline:none"></td>
       <td><input type="text" placeholder="비고" value="${b.note}" oninput="bulkList[${i}].note=this.value"
         style="width:110px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:4px 8px;color:var(--text);font-family:inherit;font-size:13px;outline:none"></td>
@@ -3507,6 +3584,150 @@ function exportYearlyPDF() {
   toast('📄 PDF 장부가 새 창에서 열립니다');
 }
 
+// ========== 수령인 자동완성 ==========
+function refreshPersonList() {
+  const dl = document.getElementById('person-list');
+  if (!dl) return;
+  const seen = new Set(), out = [];
+  for (let i = history.length - 1; i >= 0 && out.length < 40; i--) {
+    const n = (history[i].person || '').trim();
+    if (!n || ['미입력','-','초기등록'].includes(n) || seen.has(n)) continue;
+    seen.add(n); out.push(n);
+  }
+  dl.innerHTML = out.map(n => `<option value="${n.replace(/"/g,'&quot;')}">`).join('');
+}
+
+// ========== 현재 페이지 다시 그리기 ==========
+function rerenderCurrentPage() {
+  const pg = localStorage.getItem('edu-current-page') || 'dashboard';
+  const map = {
+    dashboard: () => renderDashboard(), products: () => renderProducts(),
+    inout: () => { renderIOSelect(); renderIO(); }, stock: () => renderStock(),
+    alerts: () => renderAlerts(), stats: () => renderStats(),
+    bulkin: () => renderBulkIn(), bulkout: () => renderBulkOut(),
+    audit: () => renderAudit(), log: () => renderLog()
+  };
+  (map[pg] || map.dashboard)();
+}
+
+// ========== 백업 / 서버에서 다시 불러오기 ==========
+function backupData() {
+  const now = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth()+1)}${pad(now.getDate())}`;
+  const data = {
+    app: 'StockEdu', version: DATA_VERSION, exportedAt: now.toISOString(),
+    counts: { products: products.length, history: history.length, logs: actionLog.length },
+    products, history, logs: actionLog, audit: auditData
+  };
+  const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = `StockEdu_백업_${stamp}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  try { localStorage.setItem('edu-last-backup', now.toISOString()); } catch(_) {}
+  toast(`💾 백업 완료 — 상품 ${products.length}종 · 이력 ${history.length}건`);
+}
+
+async function reloadFromServer() {
+  const dirty = bulkInList.length || bulkList.length || pasteInRows.length;
+  if (dirty && !confirm('작성 중인 일괄 입출고 목록이 있어요.\n새로 불러오면 그 목록은 비워져요. 계속할까요?')) return;
+  toast('🔄 서버에서 불러오는 중...');
+  try {
+    const [sp, sh, sl] = await Promise.all([dbLoadProducts(), dbLoadHistory(), dbLoadLogs()]);
+    if (!sp || !sp.length) { toast('⚠️ 서버에서 데이터를 받지 못했어요 — 지금 화면은 그대로예요'); return; }
+    products = sp.map(sbToProduct);
+    history = sh.map(sbToHistory);
+    actionLog = sl.map(sbToLog);
+    localStorage.setItem('edu-products', JSON.stringify(products));
+    localStorage.setItem('edu-history', JSON.stringify(history));
+    localStorage.setItem('edu-log', JSON.stringify(actionLog));
+    bulkInList = []; bulkList = []; pasteInRows = [];
+    _hpCache.clear();
+    rerenderCurrentPage();
+    toast(`✅ 최신 데이터를 불러왔어요 — 상품 ${products.length}종 · 이력 ${history.length}건`);
+  } catch(e) { syncFail(e); }
+}
+
+// ========== 안전재고 일괄 설정 ==========
+function histTimeMs(h) {
+  let m = (h.date||'').match(/(\d{4})\.(\d{1,2})\.(\d{1,2})/);
+  if (m) return new Date(+m[1], +m[2]-1, +m[3]).getTime();
+  if (h.created_at) { const t = Date.parse(h.created_at); if (!isNaN(t)) return t; }
+  m = (h.date||'').match(/(\d{2})\.(\d{2})\./);
+  if (m) return new Date(new Date().getFullYear(), +m[1]-1, +m[2]).getTime();
+  return 0;
+}
+function openSafeBulk() {
+  document.getElementById('sb-search').value = '';
+  document.getElementById('sb-only-out').checked = false;
+  renderSafeBulk();
+  openModal('safe-bulk');
+}
+function renderSafeBulk() {
+  const cutoff = Date.now() - 90 * 86400000;
+  const outMap = new Map();
+  history.forEach(h => {
+    if (h.type !== 'out') return;
+    const t = histTimeMs(h); if (!t || t < cutoff) return;
+    const p = findProductForHistory(h); if (!p) return;
+    outMap.set(p, (outMap.get(p) || 0) + histBaseQty(h));
+  });
+  const esc = t => String(t).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+  const list = products.map((p, i) => ({ p, i })).filter(({ p }) => !p.inactive)
+    .sort((a, b) => a.p.name.localeCompare(b.p.name, 'ko') || (a.p.spec||'').localeCompare(b.p.spec||'', 'ko'));
+  document.getElementById('sb-body').innerHTML = list.map(({ p, i }) => {
+    const monthly = (outMap.get(p) || 0) / 3;
+    const rec = monthly > 0 ? Math.max(1, Math.ceil(monthly)) : 0;
+    const label = `${p.name}${p.model?' ['+p.model+']':''}${p.spec?' ('+p.spec+')':''}`;
+    return `<tr data-i="${i}" data-out="${monthly>0?1:0}" data-s="${esc((label+' '+(p.cat||'')).toLowerCase())}">
+      <td style="font-size:12px">${esc(label)}</td>
+      <td style="font-family:monospace;font-size:12px;color:var(--text2)">${fmtQty(p)}</td>
+      <td style="font-family:monospace;font-size:12px;color:var(--text2)">${monthly>0 ? (Math.round(monthly*10)/10)+p.unit : '-'}</td>
+      <td><input type="number" class="sb-input form-input" min="0" step="1" value="${p.safe||0}" data-orig="${p.safe||0}" data-rec="${rec}" style="width:90px;padding:4px 8px"></td>
+    </tr>`;
+  }).join('');
+}
+function filterSafeBulk() {
+  const q = document.getElementById('sb-search').value.trim().toLowerCase();
+  const onlyOut = document.getElementById('sb-only-out').checked;
+  document.querySelectorAll('#sb-body tr').forEach(tr => {
+    const ok = (!q || tr.dataset.s.includes(q)) && (!onlyOut || tr.dataset.out === '1');
+    tr.style.display = ok ? '' : 'none';
+  });
+}
+function fillSafeRecommended() {
+  let n = 0;
+  document.querySelectorAll('#sb-body .sb-input').forEach(inp => {
+    if (!(parseFloat(inp.value) > 0) && parseInt(inp.dataset.rec) > 0) { inp.value = inp.dataset.rec; n++; }
+  });
+  toast(n ? `📈 ${n}개 상품에 추천값을 채웠어요 — 확인 후 저장하세요` : '채울 상품이 없어요 (출고 기록이 없거나 이미 설정됨)');
+}
+async function saveSafeBulk() {
+  const changed = [];
+  document.querySelectorAll('#sb-body tr').forEach(tr => {
+    const inp = tr.querySelector('.sb-input');
+    const v = Math.max(0, parseInt(inp.value) || 0);
+    if (v !== (parseInt(inp.dataset.orig) || 0)) changed.push({ i: parseInt(tr.dataset.i), v });
+  });
+  if (!changed.length) { closeModal('safe-bulk'); toast('변경된 항목이 없어요'); return; }
+  const ps = [];
+  changed.forEach(({ i, v }) => {
+    const p = products[i];
+    saveLog('수정', p.name, `안전재고 ${p.safe||0} → ${v}`);
+    p.safe = v; ps.push(p);
+  });
+  localStorage.setItem('edu-products', JSON.stringify(products));
+  closeModal('safe-bulk');
+  renderProducts();
+  toast(`🛡️ ${changed.length}개 상품의 안전재고를 저장하는 중...`);
+  let fail = 0;
+  await Promise.all(ps.map(p => dbUpdateProduct(p).catch(() => { fail++; })));
+  if (fail) syncFail(new Error(fail + '건 실패'));
+  else toast(`✅ 안전재고 ${changed.length}건 저장 완료`);
+}
+
 // ========== 연말 재고 이월 ==========
 function carryOverStock() {
   // 입출고 내역 중 가장 최근 연도를 기준으로 이월 연도 계산
@@ -3582,11 +3803,13 @@ function renderAudit() {
   }
   // 카테고리 필터 옵션 초기화
   const catSel = document.getElementById('audit-cat-filter');
-  if (catSel && catSel.options.length <= 1) {
-    CATEGORIES.forEach(c => {
-      const o = document.createElement('option');
-      o.value = c; o.textContent = c; catSel.appendChild(o);
-    });
+  if (catSel) {
+    const allCats = [...new Set([...CATEGORIES, ...products.map(p => p.cat).filter(Boolean)])];
+    if (catSel.options.length - 1 !== allCats.length) {
+      const keep = catSel.value;
+      catSel.innerHTML = '<option value="">전체 카테고리</option>' + allCats.map(c => `<option value="${c}">${c}</option>`).join('');
+      catSel.value = keep;
+    }
   }
   const catF = catSel?.value || '';
   const q = document.getElementById('audit-search')?.value.toLowerCase() || '';
@@ -3961,6 +4184,12 @@ async function initApp() {
   } catch(_) {}
 
   document.getElementById('supa-loading')?.remove();
+  refreshPersonList();
+  try {
+    const lb = localStorage.getItem('edu-last-backup');
+    const days = lb ? (Date.now() - Date.parse(lb)) / 86400000 : 999;
+    if (days > 30) setTimeout(() => toast('💾 백업한 지 오래됐어요 — 왼쪽 메뉴의 "백업 받기"를 눌러 주세요'), 1500);
+  } catch(_) {}
   document.getElementById('now-date').textContent = new Date().toLocaleDateString('ko-KR', {year:'numeric',month:'long',day:'numeric'});
 
   // 마지막 페이지 복원
@@ -3986,5 +4215,6 @@ async function initApp() {
 
 initApp();
 </script>
+<datalist id="person-list"></datalist>
 </body>
 </html>
