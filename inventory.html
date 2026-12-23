@@ -2431,8 +2431,8 @@ function getFilteredDays() {
 
 function renderStatsKPI() {
   const totalQty = products.reduce((s,p) => s+p.qty, 0);
-  const totalIn = history.filter(h=>h.type==='in').reduce((s,h)=>s+histBaseQty(h), 0);
-  const totalOut = history.filter(h=>h.type==='out').reduce((s,h)=>s+histBaseQty(h), 0);
+  const totalIn = Math.round(history.filter(h=>h.type==='in').reduce((s,h)=>s+histBaseQty(h), 0)*10)/10;
+  const totalOut = Math.round(history.filter(h=>h.type==='out').reduce((s,h)=>s+histBaseQty(h), 0)*10)/10;
   const lowCount = products.filter(p => p.safe > 0 && p.qty <= p.safe).length;
   const outCount = products.filter(p => p.qty === 0).length;
   const today = new Date().toLocaleDateString('ko-KR', {month:'2-digit',day:'2-digit'}).replace(/ /g,'');
@@ -2624,8 +2624,8 @@ function renderStatsTable() {
   }
   let list = catF ? products.filter(p=>p.cat===catF) : [...products];
   list = list.map(p => {
-    const totalIn = history.filter(h=>h.type==='in'&&sameProd(h,p)).reduce((s,h)=>s+histBaseQty(h),0);
-    const totalOut = history.filter(h=>h.type==='out'&&sameProd(h,p)).reduce((s,h)=>s+histBaseQty(h),0);
+    const totalIn = Math.round(history.filter(h=>h.type==='in'&&sameProd(h,p)).reduce((s,h)=>s+histBaseQty(h),0)*100)/100;
+    const totalOut = Math.round(history.filter(h=>h.type==='out'&&sameProd(h,p)).reduce((s,h)=>s+histBaseQty(h),0)*100)/100;
     const rate = totalIn ? Math.round(totalOut/totalIn*100) : 0;
     return { ...p, totalIn, totalOut, rate };
   });
@@ -3425,8 +3425,8 @@ function exportYearlyPDF() {
 
   const filtered = [...history].filter(h => histYear(h) === year);
 
-  const totalIn = filtered.filter(h=>h.type==='in').reduce((s,h)=>s+histBaseQty(h),0);
-  const totalOut = filtered.filter(h=>h.type==='out').reduce((s,h)=>s+histBaseQty(h),0);
+  const totalIn = filtered.filter(h=>h.type==='in').length;
+  const totalOut = filtered.filter(h=>h.type==='out').length;
 
   const rows = filtered.map(h => {
     const semBadge = h.semester ? `<span style="background:#dcfce7;color:#166534;border-radius:3px;padding:1px 5px;font-size:10px;font-family:monospace">${h.semester}</span>` : '';
@@ -3440,7 +3440,7 @@ function exportYearlyPDF() {
       <td>${semBadge}</td>
       <td style="font-size:12px">${h.product}${tag?` <span style="font-size:10px;color:#2563eb;background:#eff6ff;border-radius:2px;padding:0 4px">${tag}</span>`:''}</td>
       <td style="text-align:right;font-family:monospace;font-size:12px">${h.qty}</td>
-      <td style="font-size:11px;color:#777">${h.qtyUnit||''}</td>
+      <td style="font-size:11px;color:#777">${h.qtyUnit==='낱개'?'개':(h.qtyUnit||'')}</td>
       <td style="font-size:11px;color:#777">${h.person||''}</td>
       <td style="font-size:11px;color:#999">${h.note||''}</td>
     </tr>`;
@@ -3481,13 +3481,13 @@ function exportYearlyPDF() {
     </style>
   </head><body>
     <h1>${year}년 재고관리 장부</h1>
-    <div class="meta">출력일: ${new Date().toLocaleDateString('ko-KR', {year:'numeric',month:'long',day:'numeric'})} &nbsp;|&nbsp; 총 입고: ${totalIn}개 &nbsp;|&nbsp; 총 출고: ${totalOut}개 &nbsp;|&nbsp; 내역 ${filtered.length}건</div>
+    <div class="meta">출력일: ${new Date().toLocaleDateString('ko-KR', {year:'numeric',month:'long',day:'numeric'})} &nbsp;|&nbsp; 입고 ${totalIn}건 &nbsp;|&nbsp; 출고 ${totalOut}건 &nbsp;|&nbsp; 내역 ${filtered.length}건</div>
 
     <div class="summary">
       <div class="summary-card"><div class="label">총 상품 종류</div><div class="value">${products.length}종</div></div>
-      <div class="summary-card"><div class="label">총 입고 (${year})</div><div class="value" style="color:#1d4ed8">${totalIn}</div></div>
-      <div class="summary-card"><div class="label">총 출고 (${year})</div><div class="value" style="color:#6d28d9">${totalOut}</div></div>
-      <div class="summary-card"><div class="label">연말 재고</div><div class="value">${products.reduce((s,p)=>s+p.qty,0)}</div></div>
+      <div class="summary-card"><div class="label">입고 건수 (${year})</div><div class="value" style="color:#1d4ed8">${totalIn}</div></div>
+      <div class="summary-card"><div class="label">출고 건수 (${year})</div><div class="value" style="color:#6d28d9">${totalOut}</div></div>
+      <div class="summary-card"><div class="label">재고 보유 상품</div><div class="value">${products.filter(p=>!p.inactive&&p.qty>0).length}종</div></div>
     </div>
 
     <h2>입출고 내역</h2>
