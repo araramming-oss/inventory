@@ -543,11 +543,13 @@ async function dbDeleteProduct(code) {
 // 히스토리 1건 추가
 async function dbAddHistory(h) {
   if (!SUPA_ENABLED) return;
+  if (!h.author) h.author = currentAuthor();
   const { data, error } = await sbClient.from('inventory_history').insert([{
     date: h.date, type: h.type, product: h.product,
     model: h.model||'', spec: h.spec||'', qty: h.qty,
     qty_unit: h.qtyUnit||'', person: h.person||'',
-    semester: h.semester||'', note: h.note||''
+    semester: h.semester||'', note: h.note||'',
+    ...(AUTHOR_H ? { author: h.author || '' } : {})
   }]).select('id');
   if (error) { console.error('dbAddHistory error:', JSON.stringify(error)); throw error; }
   if (data && data[0]) h.id = data[0].id;
@@ -556,11 +558,13 @@ async function dbAddHistory(h) {
 // 히스토리 여러건 추가
 async function dbAddHistoryBulk(list) {
   if (!SUPA_ENABLED || !list.length) return;
+  list.forEach(h => { if (!h.author) h.author = currentAuthor(); });
   const rows = list.map(h => ({
     date: h.date, type: h.type, product: h.product,
     model: h.model||'', spec: h.spec||'', qty: h.qty,
     qty_unit: h.qtyUnit||'', person: h.person||'',
-    semester: h.semester||'', note: h.note||''
+    semester: h.semester||'', note: h.note||'',
+    ...(AUTHOR_H ? { author: h.author || '' } : {})
   }));
   const { data, error } = await sbClient.from('inventory_history').insert(rows).select('id');
   if (error) { console.error('dbAddHistoryBulk error:', JSON.stringify(error)); throw error; }
@@ -571,7 +575,8 @@ async function dbAddHistoryBulk(list) {
 async function dbAddLog(l) {
   if (!SUPA_ENABLED) return;
   const { error } = await sbClient.from('inventory_logs').insert([{
-    date: l.date, action: l.action, name: l.name, detail: l.detail
+    date: l.date, action: l.action, name: l.name, detail: l.detail,
+    ...(AUTHOR_L ? { author: l.author || '' } : {})
   }]);
   if (error) console.error('dbAddLog error:', JSON.stringify(error));
 }
@@ -585,10 +590,10 @@ function sbToProduct(r) {
 function sbToHistory(r) {
   return { date:r.date, type:r.type, product:r.product, model:r.model,
     spec:r.spec, qty:r.qty, qtyUnit:r.qty_unit, person:r.person,
-    semester:r.semester, note:r.note, created_at:r.created_at, id:r.id };
+    semester:r.semester, note:r.note, created_at:r.created_at, id:r.id, author:r.author||'' };
 }
 function sbToLog(r) {
-  return { date:r.date, action:r.action, name:r.name, detail:r.detail };
+  return { date:r.date, action:r.action, name:r.name, detail:r.detail, author:r.author||'' };
 }
 
 // ===== 공통 헬퍼 (v90) =====
@@ -597,6 +602,85 @@ function syncFail(e) {
   console.warn('Supabase 저장 실패:', e);
   try { toast('⚠️ 서버 저장 실패 — 인터넷을 확인하고 새로고침 전에 다시 시도하세요'); } catch(_) {}
 }
+// ----- 작업자 / 취소 기록 / 서버 최신 재고 -----
+let AUTHOR_H = false, AUTHOR_L = false;   // 서버에 author 열이 있는지 (initApp에서 확인)
+const DEFAULT_AUTHORS = ['채서영', '윤아람', '함기훈'];
+function todayStr() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
+function currentAuthor() { try { return localStorage.getItem('edu-author') || ''; } catch(_) { return ''; } }
+function authorFresh() { try { return !!currentAuthor() && localStorage.getItem('edu-author-date') === todayStr(); } catch(_) { return true; } }
+function getAuthors() {
+  let extra = []; try { extra = JSON.parse(localStorage.getItem('edu-authors') || '[]'); } catch(_) {}
+  return [...new Set([...DEFAULT_AUTHORS, ...extra])];
+}
+function updateAuthorBadge() {
+  const b = document.getElementById('author-badge'); if (!b) return;
+  b.textContent = currentAuthor() ? '👤 ' + currentAuthor() : '👤 작업자 선택';
+}
+function openAuthorPick() {
+  const cur = currentAuthor();
+  document.getElementById('author-list').innerHTML = getAuthors().map(n =>
+    `<button class="btn ${n === cur ? 'btn-primary' : 'btn-secondary'}" style="justify-content:center;padding:10px" onclick="chooseAuthor('${n.replace(/'/g,"\\'")}')">${n}${n === cur ? ' (최근 선택)' : ''}</button>`).join('');
+  document.getElementById('author-new').value = '';
+  openModal('author');
+}
+function chooseAuthor(name) {
+  try { localStorage.setItem('edu-author', name); localStorage.setItem('edu-author-date', todayStr()); } catch(_) {}
+  updateAuthorBadge();
+  closeModal('author');
+  toast('👤 ' + name + ' 님으로 작업해요');
+}
+function addAuthor() {
+  const inp = document.getElementById('author-new'); const n = (inp.value || '').trim();
+  if (!n) return;
+  let extra = []; try { extra = JSON.parse(localStorage.getItem('edu-authors') || '[]'); } catch(_) {}
+  if (!getAuthors().includes(n)) { extra.push(n); try { localStorage.setItem('edu-authors', JSON.stringify(extra)); } catch(_) {} }
+  chooseAuthor(n);
+}
+// 쓰기 작업 전에 작업자 확인 (오늘 선택 안 했으면 선택창을 띄움)
+function requireAuthor() {
+  if (authorFresh()) return true;
+  openAuthorPick();
+  toast('👤 먼저 작업자를 선택해 주세요');
+  return false;
+}
+// 취소 기록: note가 '↩취소#<원본id>' 로 시작
+let _cxLen = -1, _cxSet = new Set();
+function cancelledSet() {
+  if (_cxLen !== history.length) {
+    _cxSet = new Set();
+    history.forEach(h => { const m = (h.note||'').match(/^↩취소#(\d+)/); if (m) _cxSet.add(+m[1]); });
+    _cxLen = history.length;
+  }
+  return _cxSet;
+}
+function isReversal(h) { return /^↩취소#\d+/.test(h.note || ''); }
+function isCountable(h) { return !isReversal(h) && !(h.id && cancelledSet().has(h.id)); }
+// 서버의 최신 재고를 읽어 로컬 값을 갱신 (여러 명이 동시에 쓸 때 덮어쓰기 방지). 실패하면 false.
+async function refreshQtys(plist) {
+  const codes = [...new Set(plist.filter(Boolean).map(p => p.code).filter(Boolean))];
+  if (!codes.length) return true;
+  try {
+    const { data, error } = await sbClient.from('inventory_products').select('code,qty').in('code', codes);
+    if (error) throw error;
+    (data || []).forEach(r => { if (r.qty != null) plist.filter(p => p && p.code === r.code).forEach(p => { p.qty = r.qty; }); });
+    return true;
+  } catch(e) {
+    console.warn('재고 최신화 실패:', e);
+    toast('⚠️ 서버에 연결하지 못해 처리하지 않았어요. 인터넷을 확인해 주세요');
+    return false;
+  }
+}
+// 상품 정보만 저장 (재고 수량은 건드리지 않음 — 다른 사람이 처리한 입출고를 덮어쓰지 않도록)
+async function dbUpdateProductInfo(p, oldCode) {
+  if (!SUPA_ENABLED) return;
+  if (!p.code) { p.code = nextPasteCode(p.cat); }
+  const row = { code: p.code, name: p.name, model: p.model||'', spec: p.spec||'', cat: p.cat, loc: p.loc||'', unit: p.unit,
+    safe: p.safe||0, pcs: p.pcs||0, price: p.price||0, inactive: p.inactive === true };
+  const { data, error } = await sbClient.from('inventory_products').update(row).eq('code', oldCode || p.code).select('code');
+  if (error) { console.error('dbUpdateProductInfo error:', JSON.stringify(error)); throw error; }
+  if (!data || !data.length) await dbUpdateProduct(p);   // 서버에 없던 상품이면 새로 저장
+}
+
 // 이력 ↔ 상품 매칭 (이름+모델+규격 우선, 없으면 이름만)
 const _hpCache = new Map(); let _hpLen = -1;
 function findProductForHistory(h) {
@@ -621,6 +705,7 @@ function isPcsRecord(h, p) {
 }
 // 이력 수량을 상품 기본단위(박스 등)로 환산
 function histBaseQty(h) {
+  if (!isCountable(h)) return 0;
   const p = findProductForHistory(h);
   return isPcsRecord(h, p) ? h.qty / p.pcs : h.qty;
 }
@@ -658,6 +743,7 @@ function histYear(h) {
   </div>
   <div class="header-right">
     <div class="date-badge" id="now-date"></div>
+    <div class="date-badge" id="author-badge" onclick="openAuthorPick()" title="작업자 변경" style="cursor:pointer;display:block"></div>
   </div>
 </header>
 
@@ -857,7 +943,8 @@ function histYear(h) {
         <div class="table-top" style="flex-wrap:wrap;gap:8px">
           <div style="display:flex;align-items:center;gap:10px">
             <div class="table-title">전체 입출고 내역 <span id="io-count" style="font-size:11px;color:var(--text3);font-family:monospace;margin-left:6px"></span></div>
-            <button class="btn btn-danger btn-sm" id="io-delete-btn" onclick="deleteSelectedIO()" style="display:none">🗑️ 선택 삭제 (<span id="io-selected-count">0</span>건)</button>
+            <button class="btn btn-secondary btn-sm" id="io-cancel-btn" onclick="cancelSelectedIO()" style="display:none" title="원본은 남기고 반대 기록을 추가해 재고를 되돌려요">↩ 선택 취소 (<span id="io-cancel-count">0</span>건)</button>
+            <button class="btn btn-danger btn-sm" id="io-delete-btn" onclick="deleteSelectedIO()" style="display:none" title="기록이 완전히 사라져요 (잘못 올린 테스트 기록 정리용)">🗑️ 완전 삭제 (<span id="io-selected-count">0</span>건)</button>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
             <select class="form-select" id="io-filter-year" onchange="renderIO()" style="width:90px;padding:5px 8px;font-size:12px">
@@ -884,7 +971,7 @@ function histYear(h) {
         </div>
         <table id="io-print-table">
           <thead><tr>
-            <th><input type="checkbox" id="io-check-all" onclick="toggleAllIOCheck(this)" style="cursor:pointer"></th><th>일시</th><th>구분</th><th>학기</th><th>물품명</th><th>수량</th><th>단위</th><th>규격</th><th>수령인</th><th>비고</th>
+            <th><input type="checkbox" id="io-check-all" onclick="toggleAllIOCheck(this)" style="cursor:pointer"></th><th>일시</th><th>구분</th><th>학기</th><th>물품명</th><th>수량</th><th>단위</th><th>규격</th><th>수령인</th><th>작성자</th><th>비고</th>
           </tr></thead>
           <tbody id="io-table"></tbody>
         </table>
@@ -1194,7 +1281,7 @@ function histYear(h) {
         </div>
         <table>
           <thead><tr>
-            <th>일시</th><th>작업</th><th>상품명</th><th>변경 내용</th>
+            <th>일시</th><th>작업</th><th>상품명</th><th>변경 내용</th><th>작업자</th>
           </tr></thead>
           <tbody id="log-table"></tbody>
         </table>
@@ -1261,6 +1348,19 @@ function histYear(h) {
     <div class="modal-actions">
       <button class="btn btn-secondary" onclick="closeModal('add-product')">취소</button>
       <button class="btn btn-primary" onclick="addProduct()">등록</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: 작업자 선택 -->
+<div class="modal-bg" id="modal-author">
+  <div class="modal" style="width:380px;max-width:92vw">
+    <div class="modal-title">작업자 선택</div>
+    <div style="font-size:12px;color:var(--text2);margin-bottom:12px;line-height:1.7">입출고·수정·삭제 기록에 작업자 이름이 남아요.<br>하루에 한 번 확인해요. 본인 이름을 눌러주세요.</div>
+    <div id="author-list" style="display:flex;flex-direction:column;gap:8px"></div>
+    <div style="display:flex;gap:6px;margin-top:12px">
+      <input class="form-input" id="author-new" placeholder="목록에 없으면 이름 입력" style="flex:1" onkeydown="if(event.key==='Enter')addAuthor()">
+      <button class="btn btn-secondary" onclick="addAuthor()">추가</button>
     </div>
   </div>
 </div>
@@ -1466,7 +1566,7 @@ function histYear(h) {
 
 <script>
 // ========== STATE ==========
-const DATA_VERSION = 'v91-tools';
+const DATA_VERSION = 'v92-audit';
 if (localStorage.getItem('edu-version') !== DATA_VERSION) {
   // 버전이 바뀌어도 기존 데이터는 유지 — 버전 번호만 업데이트
   localStorage.setItem('edu-version', DATA_VERSION);
@@ -1486,7 +1586,7 @@ let auditData = JSON.parse(localStorage.getItem('edu-audit-data') || '{}');
 let auditHistoryLog = JSON.parse(localStorage.getItem('edu-audit-history') || '[]');
 
 function saveLog(action, name, detail) {
-  const entry = { date: fmt(new Date()), action, name, detail };
+  const entry = { date: fmt(new Date()), action, name, detail, author: currentAuthor() };
   actionLog.unshift(entry);
   if (actionLog.length > 500) actionLog = actionLog.slice(0, 500);
   localStorage.setItem('edu-log', JSON.stringify(actionLog));
@@ -2018,6 +2118,7 @@ function renderProducts() {
 }
 
 function addProduct() {
+  if (!requireAuthor()) return;
   const code = document.getElementById('p-code').value.trim();
   const name = document.getElementById('p-name').value.trim();
   const model = document.getElementById('p-model').value.trim();
@@ -2055,8 +2156,10 @@ function editProduct(i) {
   openModal('edit-product');
 }
 function saveProduct() {
+  if (!requireAuthor()) return;
   const i = parseInt(document.getElementById('ep-idx').value);
   const oldName = products[i].name; // 수정 전 상품명
+  const oldCode = products[i].code;
   products[i].code = document.getElementById('ep-code').value.trim();
   products[i].name = document.getElementById('ep-name').value.trim();
   products[i].model = document.getElementById('ep-model').value.trim();
@@ -2083,10 +2186,11 @@ function saveProduct() {
 
   saveLog('수정', newName, `코드: ${products[i].code}`);
   localStorage.setItem('edu-products', JSON.stringify(products));
-  dbUpdateProduct(products[i]).catch(syncFail);
+  dbUpdateProductInfo(products[i], oldCode).catch(syncFail);
   closeModal('edit-product'); renderProducts(); renderIO(); toast('✅ 수정되었습니다');
 }
 function delProduct(i) {
+  if (!requireAuthor()) return;
   if (!confirm(`"${products[i].name}"을(를) 삭제할까요?`)) return;
   saveLog('삭제', products[i].name, `코드: ${products[i].code} / 카테고리: ${products[i].cat}`);
   const delCode = products[i].code;
@@ -2225,8 +2329,9 @@ function updateIOUnit() {
   }
 }
 let _ioBusy = false;
-function submitIO() {
+async function submitIO() {
   if (_ioBusy) return;
+  if (!requireAuthor()) return;
   const pi = parseInt(document.getElementById('io-product').value);
   const inputQty = parseInt(document.getElementById('io-qty').value)||0;
   const unitMode = document.getElementById('io-unit-sel').value;
@@ -2235,40 +2340,46 @@ function submitIO() {
   const p = products[pi];
   if (!p) { toast('❌ 상품을 선택하세요'); return; }
   if (!inputQty || inputQty < 1) { toast('❌ 수량을 입력하세요'); return; }
-  const isPcs = !!(p.pcs && p.pcs > 0 && unitMode === 'pcs');
-  let noteAuto = note;
-  if (isPcs) { if (!noteAuto) noteAuto = `낱개 ${inputQty}개`; }
-  else if (p.pcs && p.pcs > 0) { if (!noteAuto) noteAuto = `${inputQty}${p.unit}(${inputQty*p.pcs}개)`; }
+  _ioBusy = true;
+  try {
+    // 다른 담당자가 방금 처리한 입출고가 있을 수 있어 서버의 최신 재고를 먼저 읽음
+    if (!(await refreshQtys([p]))) return;
+    const isPcs = !!(p.pcs && p.pcs > 0 && unitMode === 'pcs');
+    let noteAuto = note;
+    if (isPcs) { if (!noteAuto) noteAuto = `낱개 ${inputQty}개`; }
+    else if (p.pcs && p.pcs > 0) { if (!noteAuto) noteAuto = `${inputQty}${p.unit}(${inputQty*p.pcs}개)`; }
 
-  // 재고 부족 검사 + 증감 (낱개 환산 상품은 낱개 수 기준)
-  if (p.pcs && p.pcs > 0) {
-    const need = isPcs ? inputQty : inputQty * p.pcs;
-    const cur = Math.round(p.qty * p.pcs);
-    if (currentIO === 'out' && cur < need) { toast(`❌ 재고가 부족합니다 (현재 ${cur}개)`); return; }
-    adjustQty(p, currentIO === 'in' ? need : -need, true);
-  } else {
-    if (currentIO === 'out' && p.qty + 1e-9 < inputQty) { toast('❌ 재고가 부족합니다'); return; }
-    adjustQty(p, currentIO === 'in' ? inputQty : -inputQty);
+    // 재고 부족 검사 + 증감 (낱개 환산 상품은 낱개 수 기준)
+    if (p.pcs && p.pcs > 0) {
+      const need = isPcs ? inputQty : inputQty * p.pcs;
+      const cur = Math.round(p.qty * p.pcs);
+      if (currentIO === 'out' && cur < need) { toast(`❌ 재고가 부족합니다 (현재 ${cur}개)`); renderIOSelect(); selectIOProduct(pi, true); return; }
+      adjustQty(p, currentIO === 'in' ? need : -need, true);
+    } else {
+      if (currentIO === 'out' && p.qty + 1e-9 < inputQty) { toast(`❌ 재고가 부족합니다 (현재 ${p.qty}${p.unit})`); renderIOSelect(); selectIOProduct(pi, true); return; }
+      adjustQty(p, currentIO === 'in' ? inputQty : -inputQty);
+    }
+
+    const semester = currentIO === 'in' ? (document.getElementById('io-semester').value || '') : '';
+    // 개 단위 상품은 박스/낱개 구분이 안 되므로 낱개 기록은 '낱개'로 저장
+    const qtyUnit = isPcs ? (p.unit === '개' ? '낱개' : '개') : p.unit;
+    const newH = { date: fmt(new Date()), type: currentIO, product: p.name, model: p.model||'', spec: p.spec||'', qty: inputQty, qtyUnit, person, semester, note: noteAuto, created_at: new Date().toISOString(), author: currentAuthor() };
+    history.push(newH);
+    localStorage.setItem('edu-products', JSON.stringify(products));
+    localStorage.setItem('edu-history', JSON.stringify(history));
+    dbUpdateProduct(p).catch(syncFail);
+    dbAddHistory(newH).then(() => localStorage.setItem('edu-history', JSON.stringify(history))).catch(syncFail);
+    renderIOSelect(); renderIO();
+    document.getElementById('io-qty').value = 1;
+    document.getElementById('io-semester').value = '';
+    document.getElementById('io-person').value = '';
+    document.getElementById('io-note').value = '';
+    // 방금 처리한 상품을 그대로 선택 유지 (같은 상품 연속 처리 편의)
+    selectIOProduct(pi, true);
+    toast(currentIO === 'in' ? '📥 입고 처리되었습니다' : '📤 출고 처리되었습니다');
+  } finally {
+    setTimeout(() => { _ioBusy = false; }, 700);
   }
-  _ioBusy = true; setTimeout(() => { _ioBusy = false; }, 700);
-
-  const semester = currentIO === 'in' ? (document.getElementById('io-semester').value || '') : '';
-  // 개 단위 상품은 박스/낱개 구분이 안 되므로 낱개 기록은 '낱개'로 저장
-  const qtyUnit = isPcs ? (p.unit === '개' ? '낱개' : '개') : p.unit;
-  const newH = { date: fmt(new Date()), type: currentIO, product: p.name, model: p.model||'', spec: p.spec||'', qty: inputQty, qtyUnit, person, semester, note: noteAuto, created_at: new Date().toISOString() };
-  history.push(newH);
-  localStorage.setItem('edu-products', JSON.stringify(products));
-  localStorage.setItem('edu-history', JSON.stringify(history));
-  dbUpdateProduct(p).catch(syncFail);
-  dbAddHistory(newH).then(() => localStorage.setItem('edu-history', JSON.stringify(history))).catch(syncFail);
-  renderIOSelect(); renderIO();
-  document.getElementById('io-qty').value = 1;
-  document.getElementById('io-semester').value = '';
-  document.getElementById('io-person').value = '';
-  document.getElementById('io-note').value = '';
-  // 방금 처리한 상품을 그대로 선택 유지 (같은 상품 연속 처리 편의)
-  selectIOProduct(pi, true);
-  toast(currentIO === 'in' ? '📥 입고 처리되었습니다' : '📤 출고 처리되었습니다');
 }
 function renderIO() {
   const q = (document.getElementById('io-search')?.value||'').toLowerCase();
@@ -2343,18 +2454,22 @@ function renderIO() {
     const semBadge = h.semester ? `<span class="badge" style="background:rgba(34,197,94,0.15);color:var(--success);font-family:monospace">${h.semester}</span>` : '-';
     const realIdx = [...history].reverse().indexOf(h);
     const origIdx = history.length - 1 - realIdx;
-    return `<tr>
+    const _rev = isReversal(h), _can = !!(h.id && cancelledSet().has(h.id));
+    const _cx = _can ? '<span class="badge" style="background:rgba(239,68,68,0.15);color:var(--danger);margin-left:4px">취소됨</span>'
+              : _rev ? '<span class="badge" style="background:rgba(148,163,184,0.2);color:var(--text2);margin-left:4px">↩ 취소 기록</span>' : '';
+    return `<tr${_can ? ' style="opacity:0.55;text-decoration:line-through"' : ''}>
     <td><input type="checkbox" class="io-check" data-idx="${origIdx}" onchange="updateIODeleteBtn()" style="cursor:pointer"></td>
     <td style="font-family:monospace;font-size:12px;color:var(--text2)">${h.date}</td>
-    <td style="white-space:nowrap"><span class="badge ${h.type==='in'?'badge-blue':'badge-purple'}">${h.type==='in'?'📥 입고':'📤 출고'}</span></td>
+    <td style="white-space:nowrap"><span class="badge ${h.type==='in'?'badge-blue':'badge-purple'}">${h.type==='in'?'📥 입고':'📤 출고'}</span>${_cx}</td>
     <td>${semBadge}</td>
     <td>${h.product}${(()=>{const tag=h.note&&h.note.length<=10?h.note:([h.model,h.spec].filter(Boolean).join(' '));return tag?`<span style="margin-left:5px;font-size:10px;background:rgba(79,142,247,0.15);color:var(--accent);border-radius:3px;padding:1px 6px;font-family:monospace">${tag}</span>`:''})()}</td>
     <td style="font-family:monospace">${h.qty}</td>
     <td style="color:var(--text2);font-size:12px">${unit}</td>
     <td style="font-size:12px">${(()=>{const tag=h.note&&h.note.length<=10?h.note:([h.model,h.spec].filter(Boolean).join(' '));return tag?`<span style="background:rgba(79,142,247,0.15);color:var(--accent);border-radius:3px;padding:1px 6px;font-family:monospace;font-size:11px">${tag}</span>`:'-'})()}</td>
     <td style="color:var(--text2);white-space:nowrap">${h.person}</td>
+    <td style="color:var(--text2);font-size:12px;white-space:nowrap">${h.author||'-'}</td>
     <td style="color:var(--text3);font-size:12px;white-space:nowrap">${h.note&&h.note.length<=10?'-':h.note||'-'}</td>
-  </tr>`;}).join('') || '<tr><td colspan="10" style="text-align:center;color:var(--text3);padding:24px">내역 없음</td></tr>';
+  </tr>`;}).join('') || '<tr><td colspan="11" style="text-align:center;color:var(--text3);padding:24px">내역 없음</td></tr>';
 }
 
 // ========== STOCK ==========
@@ -2751,8 +2866,13 @@ function renderBulkInList() {
     </tr>`;
   }).join('');
 }
-function submitBulkIn() {
+let _bulkBusy = false;
+async function submitBulkIn() {
   if (!bulkInList.length) { toast('❌ 입고 목록이 비어있습니다'); return; }
+  if (!requireAuthor()) return;
+  if (_bulkBusy) return; _bulkBusy = true;
+  try { if (!(await refreshQtys(bulkInList.map(b => products[b.pi])))) return; } finally { _bulkBusy = false; }
+  if (!bulkInList.length) return;
   const globalPerson = document.getElementById('bulkin-person-global')?.value.trim() || '';
   const globalSemester = document.getElementById('bulkin-semester-global')?.value || '';
   let ok = 0;
@@ -3002,7 +3122,8 @@ function renderPasteInPreview() {
   confirmBtn.style.display = visible.length ? '' : 'none';
 }
 
-function confirmPasteIn() {
+async function confirmPasteIn() {
+  if (!requireAuthor()) return;
   const globalPerson   = document.getElementById('bulkin-person-global')?.value.trim()   || '';
   const globalSemester = document.getElementById('bulkin-semester-global')?.value         || '';
   const active = pasteInRows.filter(r => !r.excluded);
@@ -3014,6 +3135,9 @@ function confirmPasteIn() {
     const msg = [_unchecked ? `매칭이 불확실한 줄 ${_unchecked}건` : '', _dups ? `같은 상품에 중복 매칭된 상품 ${_dups}종` : ''].filter(Boolean).join(', ');
     if (!confirm(`${msg}이(가) 있어요.\n잘못 입고될 수 있으니 목록에서 확인한 뒤 진행하는 걸 권장해요.\n\n그래도 입고할까요?`)) return;
   }
+
+  if (_bulkBusy) return; _bulkBusy = true;
+  try { if (!(await refreshQtys(active.filter(r => !r.isNew && r.matchedPi >= 0).map(r => products[r.matchedPi])))) return; } finally { _bulkBusy = false; }
 
   let inCount = 0, newCount = 0;
   const prevLen = history.length;
@@ -3123,8 +3247,12 @@ function renderBulkList() {
     </tr>`;
   }).join('');
 }
-function submitBulkOut() {
+async function submitBulkOut() {
   if (!bulkList.length) { toast('❌ 출고 목록이 비어있습니다'); return; }
+  if (!requireAuthor()) return;
+  if (_bulkBusy) return; _bulkBusy = true;
+  try { if (!(await refreshQtys(bulkList.map(b => products[b.pi])))) return; } finally { _bulkBusy = false; }
+  if (!bulkList.length) return;
   let ok = 0, fail = 0;
   const prevLen = history.length;
   const updatedPis = [];
@@ -3400,6 +3528,7 @@ async function exportEdufineAll() {
 
 
 function confirmUpload() {
+  if (!requireAuthor()) return;
   let successCount = 0;
   const prevLen = history.length;
   const updatedPis = [];
@@ -3443,33 +3572,88 @@ function updateIODeleteBtn() {
   const cnt = document.getElementById('io-selected-count');
   if (btn) btn.style.display = checked.length > 0 ? 'flex' : 'none';
   if (cnt) cnt.textContent = checked.length;
+  const cbtn = document.getElementById('io-cancel-btn'), ccnt = document.getElementById('io-cancel-count');
+  if (cbtn) cbtn.style.display = checked.length > 0 ? 'flex' : 'none';
+  if (ccnt) ccnt.textContent = checked.length;
 }
 
+// 선택한 기록을 취소: 원본은 그대로 두고 반대 방향의 '취소' 기록을 추가, 재고는 되돌림
+async function cancelSelectedIO() {
+  if (!requireAuthor()) return;
+  const checked = [...document.querySelectorAll('.io-check:checked')];
+  const targets = checked.map(c => history[parseInt(c.dataset.idx)]).filter(Boolean);
+  const cs = cancelledSet();
+  const valid = targets.filter(h => !isReversal(h) && !(h.id && cs.has(h.id)));
+  if (!valid.length) { toast('ℹ️ 이미 취소됐거나 취소 기록이라 처리할 게 없어요'); return; }
+  if (valid.some(h => !h.id)) { toast('⚠️ 아직 서버에 저장되지 않은 기록이 있어요. "새로 불러오기" 후 다시 시도해 주세요'); return; }
+  if (!confirm(`선택한 ${valid.length}건을 취소할까요?\n\n원본 기록은 남고, 반대 방향의 '취소' 기록이 추가돼요.\n재고도 자동으로 되돌아가요.`)) return;
+
+  const prods = valid.map(h => findProductForHistory(h));
+  if (prods.some(p => !p)) { toast('❌ 상품 목록에 없는 기록이 있어 취소할 수 없어요'); return; }
+  if (!(await refreshQtys(prods))) return;
+
+  const before = new Map(); prods.forEach(p => { if (!before.has(p)) before.set(p, p.qty); });
+  const revs = [];
+  valid.forEach((h, i) => {
+    const p = prods[i];
+    const sign = h.type === 'in' ? -1 : 1;
+    if (isPcsRecord(h, p)) adjustQty(p, sign * h.qty, true); else adjustQty(p, sign * h.qty);
+    const u = h.qtyUnit === '낱개' ? '개' : (h.qtyUnit || p.unit);
+    revs.push({ date: fmt(new Date()), type: h.type === 'in' ? 'out' : 'in', product: h.product, model: h.model||'', spec: h.spec||'',
+      qty: h.qty, qtyUnit: h.qtyUnit || p.unit, person: h.person||'', semester: '',
+      note: `↩취소#${h.id} (${h.date} ${h.type==='in'?'입고':'출고'} ${h.qty}${u})`,
+      created_at: new Date().toISOString(), author: currentAuthor() });
+  });
+  if ([...before.keys()].some(p => p.qty < -1e-9)) {
+    before.forEach((q, p) => { p.qty = q; });
+    toast('❌ 취소하면 재고가 마이너스가 돼서 처리하지 않았어요 (이미 출고된 입고 건일 수 있어요)');
+    return;
+  }
+  revs.forEach(r => history.push(r));
+  localStorage.setItem('edu-products', JSON.stringify(products));
+  localStorage.setItem('edu-history', JSON.stringify(history));
+  valid.forEach(h => saveLog('취소', h.product, `${h.date} ${h.type==='in'?'입고':'출고'} ${h.qty}${h.qtyUnit==='낱개'?'개':(h.qtyUnit||'')} 취소 (수령인 ${h.person||'-'})`));
+  let failed = 0;
+  try { await dbAddHistoryBulk(revs); localStorage.setItem('edu-history', JSON.stringify(history)); } catch(e) { failed++; syncFail(e); }
+  for (const p of before.keys()) { try { await dbUpdateProduct(p); } catch(e) { failed++; syncFail(e); } }
+  const allCb = document.getElementById('io-check-all'); if (allCb) allCb.checked = false;
+  renderIO(); renderDashboard(); renderStock(); updateIODeleteBtn();
+  if (!failed) toast(`↩ ${valid.length}건을 취소했어요 (원본 기록은 그대로 남아요)`);
+}
+
+// 완전 삭제: 기록이 사라지므로 잘못 올린 테스트 기록 정리용. 삭제 사실은 이력 로그에 남김
 async function deleteSelectedIO() {
+  if (!requireAuthor()) return;
   const checked = document.querySelectorAll('.io-check:checked');
   if (!checked.length) return;
-  if (!confirm(`선택한 ${checked.length}건을 삭제할까요?\n삭제된 입출고 내역만큼 재고 수량도 자동으로 복구돼요.`)) return;
+  if (!confirm(`선택한 ${checked.length}건을 완전히 삭제할까요?\n\n기록이 사라지고 되돌릴 수 없어요. 실제 입출고를 바로잡는 거라면 '선택 취소'를 쓰세요.`)) return;
+  const ans = prompt('계속하려면 "삭제"라고 입력하세요');
+  if (ans !== '삭제') { toast('삭제하지 않았어요'); return; }
 
   const idxs = [...checked].map(c => parseInt(c.dataset.idx)).sort((a,b) => b-a);
   const toDelete = idxs.map(i => history[i]).filter(Boolean);
+  const prods0 = toDelete.map(h => findProductForHistory(h)).filter(Boolean);
+  if (!(await refreshQtys(prods0))) return;
 
   // 재고 수량 복구 — 입고 삭제 시 감소, 출고 삭제 시 증가 (낱개 기록은 낱개 단위로 계산)
   const updatedProducts = [];
   toDelete.forEach(h => {
     const p = findProductForHistory(h);
     if (!p) return;
-    const sign = h.type === 'in' ? -1 : 1;
-    if (isPcsRecord(h, p)) adjustQty(p, sign * h.qty, true);
-    else adjustQty(p, sign * h.qty);
+    if (!isReversal(h) && !(h.id && cancelledSet().has(h.id)) || true) {
+      const sign = h.type === 'in' ? -1 : 1;
+      // 이미 취소된 기록/취소 기록은 재고에 영향이 서로 상쇄되므로 쌍이 아닌 단독 삭제 시에도 원래 규칙대로 되돌림
+      if (isPcsRecord(h, p)) adjustQty(p, sign * h.qty, true); else adjustQty(p, sign * h.qty);
+    }
     if (!updatedProducts.includes(p)) updatedProducts.push(p);
   });
 
-  // history에서 제거
   idxs.forEach(i => history.splice(i, 1));
   localStorage.setItem('edu-products', JSON.stringify(products));
   localStorage.setItem('edu-history', JSON.stringify(history));
+  toDelete.forEach(h => saveLog('삭제', h.product, `입출고 이력 완전삭제: ${h.date} ${h.type==='in'?'입고':'출고'} ${h.qty}${h.qtyUnit==='낱개'?'개':(h.qtyUnit||'')} (수령인 ${h.person||'-'})`));
 
-  // Supabase: id가 있으면 그 1건만 삭제 (예전엔 날짜+상품+수량이 같은 이력이 전부 지워질 수 있었음)
+  // Supabase: id가 있으면 그 1건만 삭제
   let failed = 0;
   for (const h of toDelete) {
     try {
@@ -3480,17 +3664,12 @@ async function deleteSelectedIO() {
       if (error) throw error;
     } catch(e) { failed++; console.warn('Supabase 삭제 실패:', e); }
   }
-  for (const p of updatedProducts) {
-    await dbUpdateProduct(p).catch(syncFail);
-  }
+  for (const p of updatedProducts) { await dbUpdateProduct(p).catch(syncFail); }
   if (failed) toast(`⚠️ ${failed}건은 서버에서 삭제하지 못했어요`);
 
   const allCb = document.getElementById('io-check-all');
   if (allCb) allCb.checked = false;
-
-  renderIO();
-  renderDashboard();
-  renderStock();
+  renderIO(); renderDashboard(); renderStock(); updateIODeleteBtn();
   if (!failed) toast(`🗑️ ${idxs.length}건 삭제 및 재고 수량 복구 완료`);
 }
 
@@ -3502,8 +3681,8 @@ function exportYearlyPDF() {
 
   const filtered = [...history].filter(h => histYear(h) === year);
 
-  const totalIn = filtered.filter(h=>h.type==='in').length;
-  const totalOut = filtered.filter(h=>h.type==='out').length;
+  const totalIn = filtered.filter(h=>h.type==='in' && isCountable(h)).length;
+  const totalOut = filtered.filter(h=>h.type==='out' && isCountable(h)).length;
 
   const rows = filtered.map(h => {
     const semBadge = h.semester ? `<span style="background:#dcfce7;color:#166534;border-radius:3px;padding:1px 5px;font-size:10px;font-family:monospace">${h.semester}</span>` : '';
@@ -3511,7 +3690,8 @@ function exportYearlyPDF() {
       ? '<span style="background:#dbeafe;color:#1e40af;border-radius:3px;padding:1px 6px;font-size:11px">입고</span>'
       : '<span style="background:#ede9fe;color:#5b21b6;border-radius:3px;padding:1px 6px;font-size:11px">출고</span>';
     const tag = h.note&&h.note.length<=10 ? h.note : ([h.model,h.spec].filter(Boolean).join(' '));
-    return `<tr>
+    const _can = !!(h.id && cancelledSet().has(h.id));
+    return `<tr${_can ? ' style="color:#999;text-decoration:line-through"' : ''}>
       <td style="font-size:11px;color:#555;font-family:monospace;white-space:nowrap">${h.date}</td>
       <td>${typeBadge}</td>
       <td>${semBadge}</td>
@@ -3519,7 +3699,8 @@ function exportYearlyPDF() {
       <td style="text-align:right;font-family:monospace;font-size:12px">${h.qty}</td>
       <td style="font-size:11px;color:#777">${h.qtyUnit==='낱개'?'개':(h.qtyUnit||'')}</td>
       <td style="font-size:11px;color:#777">${h.person||''}</td>
-      <td style="font-size:11px;color:#999">${h.note||''}</td>
+      <td style="font-size:11px;color:#777">${h.author||''}</td>
+      <td style="font-size:11px;color:#999">${h.note||''}${_can?' (취소됨)':''}</td>
     </tr>`;
   }).join('');
 
@@ -3569,8 +3750,8 @@ function exportYearlyPDF() {
 
     <h2>입출고 내역</h2>
     <table>
-      <thead><tr><th>일시</th><th>구분</th><th>학기</th><th>물품명</th><th style="text-align:right">수량</th><th>단위</th><th>수령인</th><th>비고</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="8" style="text-align:center;color:#999;padding:16px">내역 없음</td></tr>'}</tbody>
+      <thead><tr><th>일시</th><th>구분</th><th>학기</th><th>물품명</th><th style="text-align:right">수량</th><th>단위</th><th>수령인</th><th>작성자</th><th>비고</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="9" style="text-align:center;color:#999;padding:16px">내역 없음</td></tr>'}</tbody>
     </table>
 
     <h2>연말 재고 현황</h2>
@@ -3644,7 +3825,7 @@ async function reloadFromServer() {
     localStorage.setItem('edu-history', JSON.stringify(history));
     localStorage.setItem('edu-log', JSON.stringify(actionLog));
     bulkInList = []; bulkList = []; pasteInRows = [];
-    _hpCache.clear();
+    _hpCache.clear(); _cxLen = -1;
     rerenderCurrentPage();
     toast(`✅ 최신 데이터를 불러왔어요 — 상품 ${products.length}종 · 이력 ${history.length}건`);
   } catch(e) { syncFail(e); }
@@ -3705,6 +3886,7 @@ function fillSafeRecommended() {
   toast(n ? `📈 ${n}개 상품에 추천값을 채웠어요 — 확인 후 저장하세요` : '채울 상품이 없어요 (출고 기록이 없거나 이미 설정됨)');
 }
 async function saveSafeBulk() {
+  if (!requireAuthor()) return;
   const changed = [];
   document.querySelectorAll('#sb-body tr').forEach(tr => {
     const inp = tr.querySelector('.sb-input');
@@ -3723,13 +3905,14 @@ async function saveSafeBulk() {
   renderProducts();
   toast(`🛡️ ${changed.length}개 상품의 안전재고를 저장하는 중...`);
   let fail = 0;
-  await Promise.all(ps.map(p => dbUpdateProduct(p).catch(() => { fail++; })));
+  await Promise.all(ps.map(p => dbUpdateProductInfo(p).catch(() => { fail++; })));
   if (fail) syncFail(new Error(fail + '건 실패'));
   else toast(`✅ 안전재고 ${changed.length}건 저장 완료`);
 }
 
 // ========== 연말 재고 이월 ==========
 function carryOverStock() {
+  if (!requireAuthor()) return;
   // 입출고 내역 중 가장 최근 연도를 기준으로 이월 연도 계산
   let dataYear = new Date().getFullYear();
   if (history.length) {
@@ -3917,6 +4100,7 @@ function fillAuditFromSystem() {
 }
 
 async function applyAudit() {
+  if (!requireAuthor()) return;
   const diffs = [];
   products.forEach((p, pi) => {
     const val = auditData[pi];
@@ -4018,15 +4202,16 @@ function renderLog() {
   const cnt = document.getElementById('log-count');
   if (cnt) cnt.textContent = `(${actionLog.length}건)`;
   if (!actionLog.length) {
-    tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--text3);padding:32px">이력이 없습니다</td></tr>';
+    tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--text3);padding:32px">이력이 없습니다</td></tr>';
     return;
   }
-  const colorMap = { '수정': 'badge-blue', '삭제': 'badge-danger', '입고': 'badge-blue', '출고': 'badge-purple' };
+  const colorMap = { '수정': 'badge-blue', '삭제': 'badge-danger', '취소': 'badge-purple', '입고': 'badge-blue', '출고': 'badge-purple' };
   tb.innerHTML = actionLog.map(l => `<tr>
     <td style="font-family:monospace;font-size:12px;color:var(--text2)">${l.date}</td>
     <td><span class="badge ${colorMap[l.action]||'badge-ok'}">${l.action}</span></td>
     <td>${l.name}</td>
     <td style="font-size:12px;color:var(--text2)">${l.detail}</td>
+    <td style="font-size:12px;color:var(--text2);white-space:nowrap">${l.author||'-'}</td>
   </tr>`).join('');
 }
 function clearLog() {
@@ -4080,9 +4265,10 @@ function filterAlerts(type) {
 
 
 function toggleProductActive(i) {
+  if (!requireAuthor()) return;
   products[i].inactive = !products[i].inactive;
   localStorage.setItem('edu-products', JSON.stringify(products));
-  dbUpdateProduct(products[i]).catch(syncFail);
+  dbUpdateProductInfo(products[i]).catch(syncFail);
   renderProducts();
   toast(products[i].inactive ? '🔒 비활성 처리됐습니다' : '✅ 활성화됐습니다');
 }
@@ -4091,7 +4277,7 @@ function toggleProductActive(i) {
 function openModal(name) { document.getElementById('modal-'+name).classList.add('open'); }
 function closeModal(name) { document.getElementById('modal-'+name).classList.remove('open'); }
 document.querySelectorAll('.modal-bg').forEach(m => {
-  m.addEventListener('click', e => { if (e.target === m) m.classList.remove('open'); });
+  m.addEventListener('click', e => { if (e.target === m && m.id !== 'modal-author') m.classList.remove('open'); });
 });
 
 // ========== TOAST ==========
@@ -4154,6 +4340,13 @@ async function initApp() {
     }
   } catch(e) { console.warn('실사 데이터 로드 실패:', e); }
 
+  // 서버에 author 열이 있는지 확인 (없으면 작성자 기록은 화면에만 표시)
+  try {
+    const ra = await sbClient.from('inventory_history').select('author').limit(1); AUTHOR_H = !ra.error;
+    const rb = await sbClient.from('inventory_logs').select('author').limit(1); AUTHOR_L = !rb.error;
+  } catch(_) {}
+  _cxLen = -1;
+
   // 코드가 비어있는 상품 보정 (서버에서 같은 code끼리 덮어써지는 문제 방지)
   try {
     const noCode = products.filter(p => !p.code);
@@ -4185,6 +4378,9 @@ async function initApp() {
 
   document.getElementById('supa-loading')?.remove();
   refreshPersonList();
+  updateAuthorBadge();
+  if (!authorFresh()) openAuthorPick();
+  if (!AUTHOR_H) setTimeout(() => toast('⚠️ 작성자를 서버에 저장하려면 Supabase 설정이 1회 필요해요 (안내 참고)'), 2500);
   try {
     const lb = localStorage.getItem('edu-last-backup');
     const days = lb ? (Date.now() - Date.parse(lb)) / 86400000 : 999;
