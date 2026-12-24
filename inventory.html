@@ -694,6 +694,10 @@ function findProductForHistory(h) {
   _hpCache.set(key, p);
   return p;
 }
+// 이름+모델+규격이 모두 같은 상품만 (이름만 같은 다른 상품으로 잘못 연결되는 것을 막음)
+function exactProductForHistory(h) {
+  return products.find(p => p.name === h.product && (p.model||'') === (h.model||'') && (p.spec||'') === (h.spec||''));
+}
 function sameProd(h, p) {
   if (h.product !== p.name) return false;
   if (!h.model && !h.spec) return true;           // 옛 이력(모델/규격 없음)은 이름만 비교
@@ -784,6 +788,9 @@ function histYear(h) {
     <div class="nav-label">데이터</div>
     <div class="nav-item" onclick="backupData()" title="상품·이력 전체를 파일로 저장">
       <span class="icon">💾</span><span>백업 받기</span>
+    </div>
+    <div class="nav-item" onclick="openRestore()" title="이력에는 있는데 상품 목록에서 빠진 상품을 찾아 다시 등록">
+      <span class="icon">🛠️</span><span>누락 상품 복구</span>
     </div>
     <div class="nav-item" onclick="reloadFromServer()" title="다른 PC에서 바뀐 내용을 최신으로 맞춤">
       <span class="icon">🔄</span><span>새로 불러오기</span>
@@ -1365,6 +1372,25 @@ function histYear(h) {
   </div>
 </div>
 
+<!-- MODAL: 누락 상품 복구 -->
+<div class="modal-bg" id="modal-restore">
+  <div class="modal" style="width:980px;max-width:96vw;max-height:90vh;overflow-y:auto">
+    <div class="modal-title">누락 상품 복구</div>
+    <div style="font-size:12px;color:var(--text2);margin-bottom:10px;line-height:1.7">
+      입출고 이력에는 있지만 상품 목록에 없는 상품이에요. <b>재고</b>는 이력의 입고−출고로 계산한 값이에요 (실물과 다르면 고쳐 쓰세요).<br>
+      체크된 상품만 등록돼요. 이미 다른 이름으로 있는 옛 상품(2026년 3월 이전 이관분)은 체크가 꺼져 있어요. 재고 0인 상품은 '비활성'으로 등록돼서 장부 연결만 맞춰줘요.
+    </div>
+    <table>
+      <thead><tr><th style="width:34px"><input type="checkbox" onclick="restoreToggleAll(this)"></th><th>상품 (이력 기준)</th><th>이력</th><th style="width:80px">재고</th><th style="width:70px">단위</th><th style="width:140px">분류</th></tr></thead>
+      <tbody id="restore-body"></tbody>
+    </table>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" onclick="closeModal('restore')">취소</button>
+      <button class="btn btn-primary" onclick="saveRestore()">체크한 상품 등록</button>
+    </div>
+  </div>
+</div>
+
 <!-- MODAL: 안전재고 일괄 설정 -->
 <div class="modal-bg" id="modal-safe-bulk">
   <div class="modal" style="width:780px;max-width:95vw;max-height:90vh;overflow-y:auto">
@@ -1566,7 +1592,7 @@ function histYear(h) {
 
 <script>
 // ========== STATE ==========
-const DATA_VERSION = 'v92-audit';
+const DATA_VERSION = 'v93-restore';
 if (localStorage.getItem('edu-version') !== DATA_VERSION) {
   // 버전이 바뀌어도 기존 데이터는 유지 — 버전 번호만 업데이트
   localStorage.setItem('edu-version', DATA_VERSION);
@@ -3588,8 +3614,8 @@ async function cancelSelectedIO() {
   if (valid.some(h => !h.id)) { toast('⚠️ 아직 서버에 저장되지 않은 기록이 있어요. "새로 불러오기" 후 다시 시도해 주세요'); return; }
   if (!confirm(`선택한 ${valid.length}건을 취소할까요?\n\n원본 기록은 남고, 반대 방향의 '취소' 기록이 추가돼요.\n재고도 자동으로 되돌아가요.`)) return;
 
-  const prods = valid.map(h => findProductForHistory(h));
-  if (prods.some(p => !p)) { toast('❌ 상품 목록에 없는 기록이 있어 취소할 수 없어요'); return; }
+  const prods = valid.map(h => exactProductForHistory(h));
+  if (prods.some(p => !p)) { toast('❌ 상품 목록에 없는 기록이 있어 취소할 수 없어요. 사이드바 "누락 상품 복구"를 먼저 해 주세요'); return; }
   if (!(await refreshQtys(prods))) return;
 
   const before = new Map(); prods.forEach(p => { if (!before.has(p)) before.set(p, p.qty); });
@@ -3884,6 +3910,78 @@ function fillSafeRecommended() {
     if (!(parseFloat(inp.value) > 0) && parseInt(inp.dataset.rec) > 0) { inp.value = inp.dataset.rec; n++; }
   });
   toast(n ? `📈 ${n}개 상품에 추천값을 채웠어요 — 확인 후 저장하세요` : '채울 상품이 없어요 (출고 기록이 없거나 이미 설정됨)');
+}
+let _restoreGroups = [];
+function openRestore() {
+  const map = new Map();
+  history.forEach(h => {
+    if (exactProductForHistory(h)) return;
+    const k = [h.product, h.model||'', h.spec||''].join('\u0001');
+    if (!map.has(k)) map.set(k, { name: h.product, model: h.model||'', spec: h.spec||'', hs: [] });
+    map.get(k).hs.push(h);
+  });
+  const cats = [...new Set(products.map(p => p.cat).filter(Boolean))];
+  const guessCat = g => {
+    const same = products.find(p => p.name === g.name);
+    if (same) return same.cat;
+    const t = g.name + ' ' + g.spec;
+    if (/HDMI|케이블|허브|랜|CAT|USB|리더기/i.test(t)) return cats.includes('케이블') ? '케이블' : cats[0];
+    if (/키보드|마우스/.test(t)) return cats.includes('PC주변기기') ? 'PC주변기기' : cats[0];
+    if (/용지|라벨지|필름|마쉬/.test(t)) return cats.includes('용지') ? '용지' : cats[0];
+    if (/건전지|물티슈|지우개|마카|포스트잇|테이프|색연필|멀티탭/.test(t)) return cats.includes('사무용품') ? '사무용품' : cats[0];
+    return cats.includes('실험실습재료') ? '실험실습재료' : cats[0];
+  };
+  _restoreGroups = [...map.values()].map(g => {
+    const net = g.hs.reduce((a, h) => a + (isCountable(h) ? (h.type === 'in' ? h.qty : -h.qty) : 0), 0);
+    const maxCreated = g.hs.map(h => h.created_at || '').sort().pop() || '';
+    const units = g.hs.map(h => h.qtyUnit).filter(u => u && u !== '낱개');
+    g.net = Math.round(net * 100) / 100; g.unit = units.length ? units[units.length-1] : '개';
+    g.cat = guessCat(g);
+    g.recent = maxCreated >= '2026-05-01';
+    // 엡손 라벨테이프: -PX 규격이 따로 있으면 옛 표기(-PX 없음)는 같은 물건의 중복이므로 체크 해제
+    const tok = (g.spec.split(' ')[0] || '');
+    g.dup = /라벨테이프/.test(g.name) && tok && !/-PX/.test(tok) &&
+      (products.some(q => (q.spec||'').startsWith(tok + '-PX')) || [...map.values()].some(o => o !== g && (o.spec||'').startsWith(tok + '-PX')));
+    // 박스→낱개로 나눠 쓰는 상품은 단위가 섞여 자동 계산이 어려움
+    g.mixed = new Set(g.hs.map(h => h.qtyUnit)).size > 1;
+    return g;
+  }).sort((a, b) => (b.net > 0) - (a.net > 0) || a.name.localeCompare(b.name, 'ko'));
+  const esc = x => String(x).replace(/"/g, '&quot;');
+  document.getElementById('restore-body').innerHTML = _restoreGroups.map((g, i) => {
+    const bad = g.net < 0;
+    const on = g.net > 0 && g.recent && !g.dup && !g.mixed;
+    return `<tr data-i="${i}">
+      <td><input type="checkbox" class="rs-ck" ${on ? 'checked' : ''} ${bad ? 'disabled' : ''}></td>
+      <td style="font-size:12px"><b>${g.name}</b>${g.model ? ' · ' + g.model : ''}${g.spec ? '<br><span style="color:var(--text3)">' + g.spec + '</span>' : ''}${bad ? '<br><span style="color:var(--danger)">출고가 더 많아 계산이 안 맞아요 (등록 안 함)</span>' : ''}${g.dup ? '<br><span style="color:var(--text3)">-PX 규격과 같은 물건이라 중복 — 등록 안 함</span>' : ''}${g.mixed ? '<br><span style="color:var(--accent)">박스/낱개가 섞인 상품 — 재고·단위를 직접 확인하고 체크하세요</span>' : ''}${(!g.recent && g.net > 0) ? '<br><span style="color:var(--text3)">예전 이관분 — 다른 이름으로 이미 있을 수 있어요</span>' : ''}</td>
+      <td style="font-size:11px;color:var(--text2)">${g.hs.length}건</td>
+      <td><input class="form-input rs-qty" type="number" step="any" value="${Math.max(0, g.net)}" style="width:72px"></td>
+      <td><input class="form-input rs-unit" value="${esc(g.unit)}" style="width:62px"></td>
+      <td><select class="form-input rs-cat">${cats.map(c => `<option ${c === g.cat ? 'selected' : ''}>${c}</option>`).join('')}</select></td>
+    </tr>`;
+  }).join('') || '<tr><td colspan="6" style="text-align:center;color:var(--text3);padding:24px">누락된 상품이 없어요 🎉</td></tr>';
+  openModal('restore');
+}
+function restoreToggleAll(cb) { document.querySelectorAll('.rs-ck:not(:disabled)').forEach(c => { c.checked = cb.checked; }); }
+async function saveRestore() {
+  if (!requireAuthor()) return;
+  const added = [];
+  document.querySelectorAll('#restore-body tr[data-i]').forEach(tr => {
+    if (!tr.querySelector('.rs-ck').checked) return;
+    const g = _restoreGroups[parseInt(tr.dataset.i)];
+    const qty = Math.max(0, parseFloat(tr.querySelector('.rs-qty').value) || 0);
+    const cat = tr.querySelector('.rs-cat').value;
+    const pr = { code: nextPasteCode(cat), name: g.name, model: g.model, spec: g.spec, cat, loc: '', unit: tr.querySelector('.rs-unit').value.trim() || '개',
+      safe: 0, pcs: 0, qty, price: 0, inactive: qty <= 0 };
+    products.push(pr); added.push(pr);
+  });
+  if (!added.length) { toast('선택된 상품이 없어요'); return; }
+  localStorage.setItem('edu-products', JSON.stringify(products));
+  added.forEach(pr => saveLog('수정', pr.name, `누락 상품 복구 등록 (${pr.code}, 재고 ${pr.qty}${pr.unit})`));
+  closeModal('restore');
+  renderProducts(); renderStock(); renderDashboard();
+  let fail = 0;
+  for (const pr of added) { try { await dbUpdateProduct(pr); } catch(e) { fail++; syncFail(e); } }
+  if (!fail) toast(`🛠️ ${added.length}개 상품을 복구 등록했어요`);
 }
 async function saveSafeBulk() {
   if (!requireAuthor()) return;
